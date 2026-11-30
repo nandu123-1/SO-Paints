@@ -13,16 +13,16 @@ from .path import (
     corners_from_cam_to_grid,
     cross_metrics,
     infer_grid_size,
-    order_robot_corners,
     resolve_size,
     selection,
     trajectory,
 )
 
 ARM=list(JOINTS)
-# Largest commanded lead (deg) over the measured joint angle. Covers ~1.65 deg 5V gravity sag and
-# servo stiction, but bounds how hard the nib can be pushed if the paper blocks it.
-MAX_LEAD=2.5
+# Largest commanded lead (deg) of a joint over its measured angle. Must exceed 5V gravity sag
+# (~1.65 deg) plus the stiction deadband (~1.5 deg) or upward moves stall; it still halves the
+# ~8 deg an uncapped trim reached against a blocked nib.
+MAX_LEAD=4.0
 
 
 @contextmanager
@@ -260,18 +260,29 @@ def _slew_to_start(bus, target_q, rate=30.):
     bus.enable_torque(ARM)
     max_delta = float(np.max(abs(target_q - start_q)))
     n_steps = max(1, int(np.ceil(max_delta / 0.8)))
-    for step in range(1, n_steps + 1):
-        alpha = step / n_steps
-        goal = start_q + alpha * (target_q - start_q)
-        bus.sync_write('Goal_Position', dict(zip(ARM, goal.tolist())))
-        time.sleep(1.0 / rate)
-    # Keep commanding target_q (don't overwrite Goal_Position with sagged Present_Position) and let 5V servos settle
-    bus.sync_write('Goal_Position', dict(zip(ARM, target_q.tolist())))
-    settle_end = time.monotonic() + 0.6
-    while time.monotonic() < settle_end:
-        if np.max(abs(angles(bus) - target_q)) < 2.0:
-            break
-        time.sleep(1.0 / rate)
+    try:
+        for step in range(1, n_steps + 1):
+            alpha = step / n_steps
+            goal = start_q + alpha * (target_q - start_q)
+            # Closed-loop guard: a growing gap means the arm or nib is blocked, so stop marching the goal.
+            lag = float(np.max(abs(goal - angles(bus))))
+            if lag > 2 * MAX_LEAD:
+                raise RuntimeError(f'slew blocked ({lag:.1f} deg behind); clear the arm path and retry')
+            bus.sync_write('Goal_Position', dict(zip(ARM, goal.tolist())))
+            time.sleep(1.0 / rate)
+        # Keep commanding target_q (don't overwrite Goal_Position with sagged Present_Position) and let 5V servos settle
+        bus.sync_write('Goal_Position', dict(zip(ARM, target_q.tolist())))
+        settle_end = time.monotonic() + 0.6
+        while time.monotonic() < settle_end:
+            if np.max(abs(angles(bus) - target_q)) < 2.0:
+                break
+            time.sleep(1.0 / rate)
+        off = float(np.max(abs(angles(bus) - target_q)))
+        if off > 3.0:
+            raise RuntimeError(f'slew ended {off:.1f} deg from R1C1 hover; support the arm and re-teach or retry')
+    except BaseException:
+        hold(bus)
+        raise
 
 
 def follow(bus,q,marks,ids,log,rate=30.):
@@ -310,6 +321,7 @@ def follow(bus,q,marks,ids,log,rate=30.):
                     stalled = 0
                 prev_q = current
                 # Cancel 5V gravity sag whenever a step takes >1 tick so moving strokes stay lifted above the page
+                trim_before = trim.copy()
                 if iters >= 1:
                     gain = 0.22 if stalled >= 2 else 0.10
                     trim = np.clip(trim + gain * error, -5.0, 5.0)
@@ -317,12 +329,14 @@ def follow(bus,q,marks,ids,log,rate=30.):
                 aim = (target + trim) - prev_goal
                 goal = prev_goal + aim * min(1.0, step_cap / max(np.max(abs(aim)), 1e-9))
                 # Anti-windup: a goal far beyond the measured pose means something (paper, board, a hand)
-                # is blocking the joint. Cap the lead so the servo never presses harder than MAX_LEAD
-                # degrees of position error, and back off the integral trim so it cannot keep growing.
+                # is blocking that joint. Cap each joint's lead so its servo never presses harder than
+                # MAX_LEAD degrees of position error, and stop integrating trim on that joint only
+                # (conditional integration) so it cannot keep growing. Other joints keep their trim.
                 lead = goal - current
-                if np.any(abs(lead) > MAX_LEAD):
-                    goal = current + np.clip(lead, -MAX_LEAD, MAX_LEAD)
-                    trim = np.clip(trim, current - MAX_LEAD - target, current + MAX_LEAD - target)
+                saturated = abs(lead) > MAX_LEAD
+                if saturated.any():
+                    goal = np.where(saturated, current + np.clip(lead, -MAX_LEAD, MAX_LEAD), goal)
+                    trim = np.where(saturated, trim_before, trim)
                 prev_goal = goal
                 bus.sync_write('Goal_Position',dict(zip(ARM,goal.tolist())))
                 log.write(json.dumps({'s':round(time.monotonic()-start,3),'point':i,'stroke':int(ids[i]),
@@ -391,20 +405,28 @@ def grip(args):
             return
         cur = float(bus.read('Present_Position', 'gripper'))
         torque_limit = max(100, min(1000, int(getattr(args, 'torque', 750))))
-        # Re-apply torque ceiling before enabling so LeRobot's 25% overload/50% limit doesn't let the pen slip
-        bus.write('Torque_Enable', 'gripper', 0, normalize=False)
-        bus.write('Max_Torque_Limit', 'gripper', torque_limit, normalize=False)
-        bus.write('Torque_Limit', 'gripper', torque_limit, normalize=False)
-        bus.write('Protection_Current', 'gripper', min(500, max(250, torque_limit // 2)), normalize=False)
-        bus.write('Overload_Torque', 'gripper', 60, normalize=False)
         if getattr(args, 'pos', None) is not None:
             target = float(args.pos)
         elif getattr(args, 'open', False):
             target = min(100.0, cur + float(getattr(args, 'squeeze', 25.0)))
         else:
             target = max(0.0, cur - float(getattr(args, 'squeeze', 6.0)))
-        bus.write('Torque_Enable', 'gripper', 1, normalize=False)
-        bus.write('Goal_Position', 'gripper', float(np.clip(target, 0.0, 100.0)))
+        target = float(np.clip(target, 0.0, 100.0))
+        holding = bool(bus.read('Torque_Enable', 'gripper', normalize=False))
+        if holding:
+            # Already gripping a marker: never drop torque (the pen could fall onto the sheet).
+            # Torque_Limit is a RAM register and can change while torque stays on.
+            bus.write('Torque_Limit', 'gripper', torque_limit, normalize=False)
+            bus.write('Goal_Position', 'gripper', target)
+        else:
+            # Re-apply torque ceiling before enabling so LeRobot's 25% overload/50% limit doesn't let the pen slip
+            bus.write('Max_Torque_Limit', 'gripper', torque_limit, normalize=False)
+            bus.write('Torque_Limit', 'gripper', torque_limit, normalize=False)
+            bus.write('Protection_Current', 'gripper', min(500, max(250, torque_limit // 2)), normalize=False)
+            bus.write('Overload_Torque', 'gripper', 60, normalize=False)
+            # Goal first, so enabling torque cannot snap the jaws toward a stale goal register.
+            bus.write('Goal_Position', 'gripper', target)
+            bus.write('Torque_Enable', 'gripper', 1, normalize=False)
         print(
             f'Gripper locked tight: present={cur:.1f}% -> goal={target:.1f}% '
             f'(Max_Torque_Limit={torque_limit}/1000). Arm joints 1..5 unchanged.'
@@ -433,20 +455,36 @@ def calibrate_tip(args):
 def check_touched_sheet(pts_3d, diag_tol_mm=6.0, plane_tol_mm=1.0):
     """Validate 4 touched paper corners and return the desk plane [a, b, c] with Z = a*X + b*Y + c.
 
+    Points must be in touch order C1, C2, C3, C4, which runs around the sheet like the camera's
+    corner labels; the homography pairs them with the pixel corners in that same order.
+
     A 4-point homography fits exactly, so it cannot reveal a bad touch on its own. The paper is a
-    flat rectangle: its two diagonals match and all four corners lie on one plane. With 4 points a
-    single bad corner shows up as 1/4 of its height error, so 1 mm catches a >=4 mm lift.
+    flat rectangle: touched in order it is a convex quad with equal opposite sides and equal
+    diagonals, and all four corners lie on one plane. With 4 points a single bad corner shows up as
+    1/4 of its height error, so 1 mm catches a >=4 mm lift. Two corners lifted by the same amount
+    still look like a tilted flat board; the later grid checks and a test stroke must catch that.
     """
     pts = np.asarray(pts_3d, dtype=float).reshape(4, 3)
-    ordered = order_robot_corners(pts[:, :2])
-    r1c1, r1c3, r3c1, r3c3 = ordered
-    d1 = float(np.linalg.norm(r3c3 - r1c1))
-    d2 = float(np.linalg.norm(r3c1 - r1c3))
-    tol = max(diag_tol_mm, 0.04 * max(d1, d2))
-    if abs(d1 - d2) > tol:
+    if not np.isfinite(pts).all():
+        raise ValueError('touched corners must be finite')
+    xy = pts[:, :2]
+    edges = np.roll(xy, -1, axis=0) - xy
+    sides = np.linalg.norm(edges, axis=1)
+    if sides.min() < 30.0:
         raise ValueError(
-            f'touched corners are not a rectangle (diagonals {d1:.1f} vs {d2:.1f} mm); '
-            're-touch each corner dot at writing contact'
+            f'touched corners are too close together (shortest side {sides.min():.1f} mm); '
+            'touch the four different corner dots'
+        )
+    turns = edges[:, 0] * np.roll(edges, -1, axis=0)[:, 1] - edges[:, 1] * np.roll(edges, -1, axis=0)[:, 0]
+    if not (np.all(turns > 0) or np.all(turns < 0)):
+        raise ValueError('touched corners are out of order; touch C1, C2, C3, C4 around the sheet as labelled')
+    d1 = float(np.linalg.norm(xy[2] - xy[0]))
+    d2 = float(np.linalg.norm(xy[3] - xy[1]))
+    tol = max(diag_tol_mm, 0.04 * max(d1, d2))
+    if abs(d1 - d2) > tol or abs(sides[0] - sides[2]) > tol or abs(sides[1] - sides[3]) > tol:
+        raise ValueError(
+            f'touched corners are not a rectangle (diagonals {d1:.1f}/{d2:.1f} mm, '
+            f'sides {sides.round(1).tolist()} mm); re-touch each corner dot at writing contact'
         )
     A = np.column_stack([pts[:, :2], np.ones(4)])
     z_abc, _, _, _ = np.linalg.lstsq(A, pts[:, 2], rcond=None)

@@ -635,11 +635,13 @@ class SafetyMargins(unittest.TestCase):
             hardware.follow(bus, traj, [False, True], [-1, 0], log)
         rows = [json.loads(line) for line in log.getvalue().splitlines()]
         lead = max(abs(r['goal_deg'][1] - r['measured_deg'][1]) for r in rows)
-        self.assertLessEqual(lead, 2.5 + 1e-9)  # pre-fix code pushed 8 deg here
+        self.assertLessEqual(lead, 4.0 + 1e-9)  # pre-fix code pushed 8 deg here
 
     def test_touched_sheet_must_be_flat_rectangle(self):
-        sheet = np.array([[350., 100., -20.], [350., -100., -20.], [200., 100., -20.], [200., -100., -20.]])
+        # Touch order C1..C4 runs around the sheet.
+        sheet = np.array([[350., 100., -20.], [350., -100., -20.], [200., -100., -20.], [200., 100., -20.]])
         np.testing.assert_allclose(hardware.check_touched_sheet(sheet), [0., 0., -20.], atol=1e-9)
+        hardware.check_touched_sheet(sheet[::-1])  # either direction around the sheet
         tilted = sheet.copy()
         tilted[:, 2] += 0.02 * tilted[:, 0]
         hardware.check_touched_sheet(tilted)
@@ -648,9 +650,16 @@ class SafetyMargins(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'flat sheet'):
             hardware.check_touched_sheet(lifted)
         skewed = sheet.copy()
-        skewed[3, :2] += [-25.0, 0.0]
+        skewed[2, :2] += [-25.0, 0.0]
         with self.assertRaisesRegex(ValueError, 'rectangle'):
             hardware.check_touched_sheet(skewed)
+        trapezoid = np.array([[350., 100., -20.], [350., -100., -20.], [200., -40., -20.], [200., 40., -20.]])
+        with self.assertRaisesRegex(ValueError, 'rectangle'):
+            hardware.check_touched_sheet(trapezoid)
+        with self.assertRaisesRegex(ValueError, 'too close'):
+            hardware.check_touched_sheet(np.array([[280., 0., -20.]] * 4))
+        with self.assertRaisesRegex(ValueError, 'out of order'):
+            hardware.check_touched_sheet(sheet[[0, 1, 3, 2]])
 
 
 class ServoInLoop(unittest.TestCase):
@@ -677,8 +686,25 @@ class ServoInLoop(unittest.TestCase):
         self.assertGreater(stats['max_contact_force_n'], 0)
 
     def test_lead_cap_reduces_peak_force_on_raised_board(self):
+        # Board 8 mm above the taught plane: the controller stops on its tracking timeout either way,
+        # but the lead cap lowers the force pressed into the page before it does (~4.5 N vs ~6.7 N).
+        from portrait.simbus import MujocoBus, follow
+
+        def peak(no_lead_cap):
+            bus = MujocoBus(self.q[0], grid=self.grid, board_raise_mm=8)
+            with self.assertRaisesRegex(RuntimeError, 'timeout|too far'):
+                follow(bus, self.q, self.marks, self.ids, StringIO(), no_lead_cap=no_lead_cap)
+            return max(step.peak_force_n for step in bus.steps)
+
         original_lead = hardware.MAX_LEAD
-        capped = self.run_swatch(board_raise_mm=3)
-        uncapped = self.run_swatch(board_raise_mm=3, no_lead_cap=True)
+        capped, uncapped = peak(False), peak(True)
         self.assertEqual(hardware.MAX_LEAD, original_lead)
-        self.assertLess(capped['max_contact_force_n'], uncapped['max_contact_force_n'])
+        self.assertLess(capped, 0.8 * uncapped)
+
+    def test_lead_cap_does_not_stall_weak_servo_with_stiction(self):
+        # Review regression: kp 7 + friction 0.18 (sag plus stiction > 2.5 deg) stalled a 2.5 deg cap.
+        from portrait.simbus import MujocoBus, follow
+
+        q, _, marks, ids = trajectory(selection('black', 0, 3), self.grid)
+        stats = follow(MujocoBus(q[0], grid=self.grid, kp=7.0, frictionloss=0.18), q, marks, ids, StringIO())
+        self.assertGreater(stats['ink_contact_fraction'], 0.8)
