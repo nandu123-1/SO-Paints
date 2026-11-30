@@ -15,7 +15,7 @@ from PIL import Image, ImageDraw
 
 from .path import resolve_size
 
-DEFAULT_PROFILE_PATH = Path.home() / '.cache' / 'huggingface' / 'lerobot' / 'robots' / 'aso104.json'
+DEFAULT_PROFILE_PATH = Path(os.environ.get('PORTRAIT_CAM_PROFILE') or Path.home() / '.cache' / 'huggingface' / 'lerobot' / 'robots' / 'aso104.json')
 BUILTIN_NAME_HINTS = ('hp true vision', 'integrated', 'easycamera', 'droidcam')
 
 

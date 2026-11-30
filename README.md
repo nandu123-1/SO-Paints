@@ -93,22 +93,22 @@ Built on top of the original SO-101 follower workflow:
   .venv/bin/python -m portrait sim --mount pen-holder --pen-extension 70 --out out/sim_pen
 
   # Teach & run real hardware under separate profile IDs for each mount
-  /home/sunraku/.local/share/uv/tools/lelab/bin/python -m portrait teach --id so101_pen --port /dev/ttyACM0 --color black --mount pen-holder --pen-extension 70
-  /home/sunraku/.local/share/uv/tools/lelab/bin/python -m portrait run   --id so101_pen --port /dev/ttyACM0 --color black --mode draw --strokes out/my_sketch.json --execute
+  .venv/bin/python -m portrait teach --id so101_pen --port /dev/ttyACM0 --color black --mount pen-holder --pen-extension 70
+  .venv/bin/python -m portrait run   --id so101_pen --port /dev/ttyACM0 --color black --mode draw --strokes out/my_sketch.json --execute
   ```
 - **Photo-to-Sketch Stroke Converter (`portrait convert`)**:
   ```sh
   .venv/bin/python -m portrait convert photo.jpg --style sketch --out out/my_sketch.json --preview out/my_sketch.png
   .venv/bin/python -m portrait sim --mount pen-holder --strokes out/my_sketch.json --nib-width 2 --out out/sim_my_sketch
   ```
-- **USB Camera & Auto Paper Detection (`portrait cam`, `calibrate-cam`, `teach --from-cam`)**:
+- **USB Camera & Auto Paper Detection (`portrait cam`, `calibrate-cam`, `teach --from-cam`)**: named camera roles (`--cam phone|wrist`) come from a LeRobot robot JSON, by default `~/.cache/huggingface/lerobot/robots/aso104.json`; point `PORTRAIT_CAM_PROFILE` at your own file or pass `--index N`. `calibrate-cam` rejects corner touches that do not form a flat rectangle. Add `--touch-z` to `teach --from-cam` whenever the board, sheet stack or pen changed.
   ```sh
-  /home/sunraku/.local/share/uv/tools/lelab/bin/python -m portrait cam --list
-  /home/sunraku/.local/share/uv/tools/lelab/bin/python -m portrait cam --cam phone --detect-paper --snapshot out/desk.png
+  .venv/bin/python -m portrait cam --list
+  .venv/bin/python -m portrait cam --cam phone --detect-paper --snapshot out/desk.png
 
   # Custom gripped pen tip pivot calibration + fast 5-pose or overhead-camera sheet calibration
-  /home/sunraku/.local/share/uv/tools/lelab/bin/python -m portrait calibrate-tip --id aso104 --port /dev/ttyACM0
-  /home/sunraku/.local/share/uv/tools/lelab/bin/python -m portrait calibrate-cam --id aso104 --port /dev/ttyACM0 --color black --mount gripper --tip 57.53 12.88 -130.26
-  /home/sunraku/.local/share/uv/tools/lelab/bin/python -m portrait teach         --id aso104 --port /dev/ttyACM0 --color black --mount gripper --tip 57.53 12.88 -130.26 --from-cam
-  /home/sunraku/.local/share/uv/tools/lelab/bin/python -m portrait teach         --id aso104 --port /dev/ttyACM0 --color black --mount gripper --tip 57.53 12.88 -130.26 --auto-size --quick
+  .venv/bin/python -m portrait calibrate-tip --id aso104 --port /dev/ttyACM0
+  .venv/bin/python -m portrait calibrate-cam --id aso104 --port /dev/ttyACM0 --color black --mount gripper --tip 57.53 12.88 -130.26
+  .venv/bin/python -m portrait teach         --id aso104 --port /dev/ttyACM0 --color black --mount gripper --tip 57.53 12.88 -130.26 --from-cam
+  .venv/bin/python -m portrait teach         --id aso104 --port /dev/ttyACM0 --color black --mount gripper --tip 57.53 12.88 -130.26 --auto-size --quick
   ```

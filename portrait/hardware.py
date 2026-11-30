@@ -13,12 +13,16 @@ from .path import (
     corners_from_cam_to_grid,
     cross_metrics,
     infer_grid_size,
+    order_robot_corners,
     resolve_size,
     selection,
     trajectory,
 )
 
 ARM=list(JOINTS)
+# Largest commanded lead (deg) over the measured joint angle. Covers ~1.65 deg 5V gravity sag and
+# servo stiction, but bounds how hard the nib can be pushed if the paper blocks it.
+MAX_LEAD=2.5
 
 
 @contextmanager
@@ -157,7 +161,10 @@ def _teach_from_cam(args, path, mount, tip, digest):
     seed_q = np.asarray(cal['seed_q'], dtype=float)
     use_tip = np.asarray(cal['tip'], dtype=float) if getattr(args, 'tip', None) is None else tip
 
-    if getattr(args, 'touch_z', False):
+    if not getattr(args, 'touch_z', False):
+        print('Note: reusing the desk height from calibrate-cam. If the board, sheet stack or pen changed, '
+              'rerun with --touch-z before drawing.')
+    else:
         with connection(args.port, args.id) as (bus, _, _):
             if any(torque(bus)):
                 raise ValueError('support the arm, then use release before touching Z height')
@@ -309,6 +316,13 @@ def follow(bus,q,marks,ids,log,rate=30.):
                 step_cap = min(4.5, 0.8 + 0.35 * stalled)
                 aim = (target + trim) - prev_goal
                 goal = prev_goal + aim * min(1.0, step_cap / max(np.max(abs(aim)), 1e-9))
+                # Anti-windup: a goal far beyond the measured pose means something (paper, board, a hand)
+                # is blocking the joint. Cap the lead so the servo never presses harder than MAX_LEAD
+                # degrees of position error, and back off the integral trim so it cannot keep growing.
+                lead = goal - current
+                if np.any(abs(lead) > MAX_LEAD):
+                    goal = current + np.clip(lead, -MAX_LEAD, MAX_LEAD)
+                    trim = np.clip(trim, current - MAX_LEAD - target, current + MAX_LEAD - target)
                 prev_goal = goal
                 bus.sync_write('Goal_Position',dict(zip(ARM,goal.tolist())))
                 log.write(json.dumps({'s':round(time.monotonic()-start,3),'point':i,'stroke':int(ids[i]),
@@ -416,6 +430,35 @@ def calibrate_tip(args):
         print(f'Pass this to teach/sim: --tip {rounded[0]} {rounded[1]} {rounded[2]}')
 
 
+def check_touched_sheet(pts_3d, diag_tol_mm=6.0, plane_tol_mm=1.0):
+    """Validate 4 touched paper corners and return the desk plane [a, b, c] with Z = a*X + b*Y + c.
+
+    A 4-point homography fits exactly, so it cannot reveal a bad touch on its own. The paper is a
+    flat rectangle: its two diagonals match and all four corners lie on one plane. With 4 points a
+    single bad corner shows up as 1/4 of its height error, so 1 mm catches a >=4 mm lift.
+    """
+    pts = np.asarray(pts_3d, dtype=float).reshape(4, 3)
+    ordered = order_robot_corners(pts[:, :2])
+    r1c1, r1c3, r3c1, r3c3 = ordered
+    d1 = float(np.linalg.norm(r3c3 - r1c1))
+    d2 = float(np.linalg.norm(r3c1 - r1c3))
+    tol = max(diag_tol_mm, 0.04 * max(d1, d2))
+    if abs(d1 - d2) > tol:
+        raise ValueError(
+            f'touched corners are not a rectangle (diagonals {d1:.1f} vs {d2:.1f} mm); '
+            're-touch each corner dot at writing contact'
+        )
+    A = np.column_stack([pts[:, :2], np.ones(4)])
+    z_abc, _, _, _ = np.linalg.lstsq(A, pts[:, 2], rcond=None)
+    plane_err = float(np.max(abs(A @ z_abc - pts[:, 2])))
+    if plane_err > plane_tol_mm:
+        raise ValueError(
+            f'touched corners are not on one flat sheet (off-plane {plane_err:.1f} mm); '
+            'one corner was probably lifted or pressed too hard'
+        )
+    return z_abc
+
+
 def calibrate_cam(args):
     """Calibrate pixel->robot homography & desk Z plane once using 4 detected paper corners."""
     from .camera import _cv2, capture_frame_rgb, detect_paper_quad, find_so101_camera, live_corner_monitor
@@ -471,12 +514,10 @@ def calibrate_cam(args):
 
     corner_qs = np.array([c0, c1, c2, c3], dtype=float)
     pts_3d = forward(corner_qs, tip=tip)
+    z_abc = check_touched_sheet(pts_3d)
     H, _ = cv2.findHomography(px_corners.astype(np.float32), pts_3d[:, :2].astype(np.float32))
     if H is None:
         raise RuntimeError('Could not fit camera-to-robot homography')
-    # Fit desk plane Z = a*X + b*Y + c
-    A = np.column_stack([pts_3d[:, :2], np.ones(4)])
-    z_abc, _, _, _ = np.linalg.lstsq(A, pts_3d[:, 2], rcond=None)
 
     cal_path = profile_dir / 'cam_calibration.json'
     cal_data = {

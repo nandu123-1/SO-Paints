@@ -608,3 +608,46 @@ class Reproduction(unittest.TestCase):
         q_lifted, _, _, _ = trajectory(batch, g, air=False, z_offset_mm=6.0)
         dz = forward(q_lifted, tip=TIP)[:, 2] - forward(q_draw, tip=TIP)[:, 2]
         np.testing.assert_allclose(dz, 6.0, atol=0.05)
+
+
+class SafetyMargins(unittest.TestCase):
+    def test_blocked_nib_cannot_wind_up(self):
+        # The page stops shoulder_lift 1 deg past hover; the plan asks for 4 deg. Trim must not keep pushing.
+        class PaperBus(RecordingBus):
+            def __init__(self, q, floor):
+                super().__init__(q)
+                self.floor = floor
+            def sync_write(self, name, values, **kwargs):
+                self.writes.append(values.copy())
+                if name == 'Goal_Position':
+                    self.q.update(values)
+                    self.q['shoulder_lift'] = min(self.q['shoulder_lift'], self.floor)
+
+        import itertools
+        q = virtual_grid()[1, 0, 0]
+        bus = PaperBus(q, floor=q[1] + 1.0)
+        log = StringIO()
+        clock = itertools.count(0, .01)
+        traj = np.stack([q, q + np.array([0.0, 4.0, 0.0, 0.0, 0.0])])
+        with patch('portrait.hardware.time.sleep'), \
+                patch('portrait.hardware.time.monotonic', side_effect=lambda: next(clock)), \
+                self.assertRaisesRegex(RuntimeError, 'timeout'):
+            hardware.follow(bus, traj, [False, True], [-1, 0], log)
+        rows = [json.loads(line) for line in log.getvalue().splitlines()]
+        lead = max(abs(r['goal_deg'][1] - r['measured_deg'][1]) for r in rows)
+        self.assertLessEqual(lead, 2.5 + 1e-9)  # pre-fix code pushed 8 deg here
+
+    def test_touched_sheet_must_be_flat_rectangle(self):
+        sheet = np.array([[350., 100., -20.], [350., -100., -20.], [200., 100., -20.], [200., -100., -20.]])
+        np.testing.assert_allclose(hardware.check_touched_sheet(sheet), [0., 0., -20.], atol=1e-9)
+        tilted = sheet.copy()
+        tilted[:, 2] += 0.02 * tilted[:, 0]
+        hardware.check_touched_sheet(tilted)
+        lifted = sheet.copy()
+        lifted[1, 2] += 8.0
+        with self.assertRaisesRegex(ValueError, 'flat sheet'):
+            hardware.check_touched_sheet(lifted)
+        skewed = sheet.copy()
+        skewed[3, :2] += [-25.0, 0.0]
+        with self.assertRaisesRegex(ValueError, 'rectangle'):
+            hardware.check_touched_sheet(skewed)

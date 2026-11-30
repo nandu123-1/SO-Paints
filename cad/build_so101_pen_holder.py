@@ -385,7 +385,7 @@ def write_print_plate_3mf(
 
 
 def main() -> None:
-    out_dir = Path("/home/sunraku/claude-paints-jensen/cad")
+    out_dir = Path(__file__).resolve().parent
     out_dir.mkdir(parents=True, exist_ok=True)
 
     doc = App.newDocument("SO101_PenHolder")
