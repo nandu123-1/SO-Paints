@@ -48,6 +48,15 @@ def main():
     _add_mount_args(sim, mount_default='gripper')
     _add_paper_arg(sim)
 
+    simbus = sub.add_parser('simbus', help='run the hardware controller against MuJoCo servos')
+    simbus.add_argument('--color', required=True, choices=COLORS)
+    simbus.add_argument('--start', type=int, default=0)
+    simbus.add_argument('--count', type=int, default=1)
+    simbus.add_argument('--strokes')
+    simbus.add_argument('--kp', type=float, help='position gain in N·m/rad')
+    simbus.add_argument('--force', type=float, help='servo torque limit in N·m')
+    simbus.add_argument('--no-lead-cap', action='store_true', help='disable the controller lead cap for comparison')
+
     guide = sub.add_parser('template', help='write printable registration sheet')
     guide.add_argument('--out', default='out/registration.svg')
     _add_paper_arg(guide)
@@ -148,6 +157,9 @@ def main():
                 tip=args.tip,
                 size_mm=args.paper_size,
             )
+        elif args.command == 'simbus':
+            from .simbus import run
+            run(args)
         elif args.command == 'convert':
             from .convert import convert_portrait
             counts = convert_portrait(

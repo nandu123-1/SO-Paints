@@ -651,3 +651,34 @@ class SafetyMargins(unittest.TestCase):
         skewed[3, :2] += [-25.0, 0.0]
         with self.assertRaisesRegex(ValueError, 'rectangle'):
             hardware.check_touched_sheet(skewed)
+
+
+class ServoInLoop(unittest.TestCase):
+    def setUp(self):
+        self.grid = virtual_grid()
+        batch = selection('black', 0, 1, swatch=True)
+        self.q, _, self.marks, self.ids = trajectory(batch, self.grid)
+
+    def run_swatch(self, *, board_raise_mm=0.0, no_lead_cap=False):
+        from portrait.simbus import MujocoBus, follow
+
+        bus = MujocoBus(self.q[0], grid=self.grid, board_raise_mm=board_raise_mm)
+        log = StringIO()
+        stats = follow(bus, self.q, self.marks, self.ids, log, no_lead_cap=no_lead_cap)
+        rows = [json.loads(line) for line in log.getvalue().splitlines()]
+        self.assertEqual(rows[-1]['point'], len(self.q) - 1)
+        self.assertAlmostEqual(bus.data.time, len(bus.steps) / 30)
+        return stats
+
+    def test_swatch_completes_with_ink_contact(self):
+        stats = self.run_swatch()
+        self.assertGreater(stats['ink_contact_fraction'], 0.8)
+        self.assertGreater(stats['max_tracking_error_deg'], 0)
+        self.assertGreater(stats['max_contact_force_n'], 0)
+
+    def test_lead_cap_reduces_peak_force_on_raised_board(self):
+        original_lead = hardware.MAX_LEAD
+        capped = self.run_swatch(board_raise_mm=3)
+        uncapped = self.run_swatch(board_raise_mm=3, no_lead_cap=True)
+        self.assertEqual(hardware.MAX_LEAD, original_lead)
+        self.assertLess(capped['max_contact_force_n'], uncapped['max_contact_force_n'])
