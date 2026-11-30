@@ -10,6 +10,7 @@ requires-python = ">=3.12,<3.14"
 dependencies = ["numpy>=1.26,<3", "pillow>=10,<13", "mujoco==3.3.7"]
 
 [project.optional-dependencies]
+vision = ["opencv-python-headless>=4.8"]
 hardware = ["lerobot[feetech] @ https://github.com/huggingface/lerobot/archive/fe1c54594f6ba275fccf210b9f7b11f0e2324b89.tar.gz"]
 
 [tool.setuptools]

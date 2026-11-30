@@ -81,3 +81,34 @@ The exact input is [strokes.json](portrait/strokes.json). The original canvas ex
 ```sh
 python -m unittest discover -s tests -v
 ```
+
+## Custom Pen Holder, Photo-to-Sketch & USB Camera
+
+Built on top of the original SO-101 follower workflow:
+
+- **3D-Printed Quick-Swap Pen Holder (`cad/`)**: Print [`cad/SO101_PenHolder_PrintPlate.3mf`](cad/SO101_PenHolder_PrintPlate.3mf) (`SO101_PenHolder_Body` + `SO101_Thumbscrew_M8`) and swap it onto the `wrist_roll` horn using the same 4 screws (leaving the unbolted gripper servo plugged into the bus cable for `SO101Follower` connection).
+- **Dual-Mount Kinematics (`--mount gripper | pen-holder`)**:
+  ```sh
+  # Simulate with the custom pen holder (pen sticking 70 mm past bottom rim, 90°-indexed on horn)
+  .venv/bin/python -m portrait sim --mount pen-holder --pen-extension 70 --out out/sim_pen
+
+  # Teach & run real hardware under separate profile IDs for each mount
+  /home/sunraku/.local/share/uv/tools/lelab/bin/python -m portrait teach --id so101_pen --port /dev/ttyACM0 --color black --mount pen-holder --pen-extension 70
+  /home/sunraku/.local/share/uv/tools/lelab/bin/python -m portrait run   --id so101_pen --port /dev/ttyACM0 --color black --mode draw --strokes out/my_sketch.json --execute
+  ```
+- **Photo-to-Sketch Stroke Converter (`portrait convert`)**:
+  ```sh
+  .venv/bin/python -m portrait convert photo.jpg --style sketch --out out/my_sketch.json --preview out/my_sketch.png
+  .venv/bin/python -m portrait sim --mount pen-holder --strokes out/my_sketch.json --nib-width 2 --out out/sim_my_sketch
+  ```
+- **USB Camera & Auto Paper Detection (`portrait cam`, `calibrate-cam`, `teach --from-cam`)**:
+  ```sh
+  /home/sunraku/.local/share/uv/tools/lelab/bin/python -m portrait cam --list
+  /home/sunraku/.local/share/uv/tools/lelab/bin/python -m portrait cam --cam phone --detect-paper --snapshot out/desk.png
+
+  # Custom gripped pen tip pivot calibration + fast 5-pose or overhead-camera sheet calibration
+  /home/sunraku/.local/share/uv/tools/lelab/bin/python -m portrait calibrate-tip --id aso104 --port /dev/ttyACM0
+  /home/sunraku/.local/share/uv/tools/lelab/bin/python -m portrait calibrate-cam --id aso104 --port /dev/ttyACM0 --color black --mount gripper --tip 57.53 12.88 -130.26
+  /home/sunraku/.local/share/uv/tools/lelab/bin/python -m portrait teach         --id aso104 --port /dev/ttyACM0 --color black --mount gripper --tip 57.53 12.88 -130.26 --from-cam
+  /home/sunraku/.local/share/uv/tools/lelab/bin/python -m portrait teach         --id aso104 --port /dev/ttyACM0 --color black --mount gripper --tip 57.53 12.88 -130.26 --auto-size --quick
+  ```

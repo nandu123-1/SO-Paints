@@ -6,8 +6,17 @@ from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 import numpy as np
-from .model import JOINTS
-from .path import check_grid, trajectory, selection
+from .model import JOINTS, fit_tip, forward, resolve_tip
+from .path import (
+    build_quick_grid,
+    check_grid,
+    corners_from_cam_to_grid,
+    cross_metrics,
+    infer_grid_size,
+    resolve_size,
+    selection,
+    trajectory,
+)
 
 ARM=list(JOINTS)
 
@@ -57,24 +66,174 @@ def profile_path(args):
     return Path('local')/args.id/(args.color+'.json')
 
 
+def _args_tip(args):
+    mount = getattr(args, 'mount', None) or 'gripper'
+    tip = resolve_tip(
+        mount=mount,
+        pen_extension_mm=getattr(args, 'pen_extension', 70.0),
+        mount_angle=getattr(args, 'mount_angle', 90.0),
+        tip=getattr(args, 'tip', None),
+    )
+    return mount, tip
+
+
+def _prompt_cross_with_spacer(bus, label_rc, tip, on_phase=None):
+    while True:
+        if on_phase is not None:
+            on_phase('contact')
+        input(f'{label_rc}, writing contact. Hold still and press Enter: ')
+        c_q = stationary(bus)
+        if on_phase is not None:
+            on_phase('spacer')
+        input(f'{label_rc}, 8 mm spacer on the same cross. Hold still and press Enter: ')
+        h_q = stationary(bus)
+        dz, drift, d_roll, d_pitch = cross_metrics(c_q, h_q, tip=tip)
+        if 3.0 <= dz <= 16.0 and drift <= 9.0:
+            print(f'  OK {label_rc}: lift={dz:.1f} mm, drift={drift:.1f} mm')
+            return c_q, h_q
+        hint = ' (arm did not lift — slide an 8 mm spacer under the pen tip!)' if abs(dz) < 1.5 else ''
+        print(
+            f'  Retry {label_rc}: measured lift={dz:.1f} mm (need 3..16){hint}, '
+            f'drift={drift:.1f} mm (need <=9), tilt delta=(roll {d_roll:.1f} deg, pitch {d_pitch:.1f} deg). '
+            'Keep wrist tilt steady (or run calibrate-tip if using a custom grip).'
+        )
+
+
+def _prompt_corner_match(bus, label_rc, ref_q):
+    ref_roll = float(ref_q[4])
+    ref_pitch = float(ref_q[1:4].sum())
+    while True:
+        input(f'{label_rc}, writing contact. Hold still and press Enter: ')
+        q = stationary(bus)
+        d_roll = float(q[4] - ref_roll)
+        d_pitch = float(q[1:4].sum() - ref_pitch)
+        if abs(d_roll) <= 30.0 and abs(d_pitch) <= 38.0:
+            print(f'  OK {label_rc}: delta vs ref=(roll {d_roll:+.1f} deg, pitch {d_pitch:+.1f} deg)')
+            return q
+        print(
+            f'  Retry {label_rc}: wrist tilted too far from ref '
+            f'(roll {d_roll:+.1f} deg, pitch {d_pitch:+.1f} deg). Match first hand angle!'
+        )
+
+
+def _save_taught_profile(path, args, mount, tip, recorded_size, digest, grid, source='hand-taught'):
+    record = {
+        'schema': 1, 'source': source, 'id': args.id, 'color': args.color,
+        'mount': mount, 'tip': tip.tolist(), 'paper_mm': np.round(recorded_size, 2).tolist(),
+        'calibration': digest, 'grid': grid.tolist(),
+    }
+    with path.open('x') as f:
+        json.dump(record, f, indent=1)
+    print(f'Saved {path} (paper_mm={record["paper_mm"]})')
+
+
+def _teach_from_cam(args, path, mount, tip, digest):
+    from .camera import capture_frame_rgb, detect_paper_quad, find_so101_camera
+
+    cal_path = path.parent / 'cam_calibration.json'
+    if not cal_path.is_file():
+        raise ValueError(f'{cal_path} missing; run calibrate-cam first')
+    cal = json.loads(cal_path.read_text())
+    if cal.get('calibration') != digest:
+        raise ValueError('motor calibration changed; re-run calibrate-cam')
+
+    cam_role = getattr(args, 'cam', None) or cal.get('cam_role', 'phone')
+    spec = find_so101_camera(explicit_index=getattr(args, 'index', None), cam_role=cam_role)
+    if spec is None:
+        raise RuntimeError('No camera found for --from-cam')
+
+    input('Move the arm clear off the white sheet so the overhead camera can see all 4 corners, then press Enter: ')
+    frame = capture_frame_rgb(spec)
+    dbg = path.parent / 'last_cam_paper.png'
+    px_corners = detect_paper_quad(frame, debug_out=dbg)
+
+    H = np.asarray(cal['homography_px_to_xy'], dtype=float)
+    pts_h = np.hstack([px_corners, np.ones((4, 1))])
+    mapped = (H @ pts_h.T).T
+    xy_mm = mapped[:, :2] / mapped[:, 2:3]
+
+    z_plane = list(cal['z_plane_abc'])
+    dz_mm = float(cal['dz_mm'])
+    seed_q = np.asarray(cal['seed_q'], dtype=float)
+    use_tip = np.asarray(cal['tip'], dtype=float) if getattr(args, 'tip', None) is None else tip
+
+    if getattr(args, 'touch_z', False):
+        with connection(args.port, args.id) as (bus, _, _):
+            if any(torque(bus)):
+                raise ValueError('support the arm, then use release before touching Z height')
+            input('Touch the pen gently to the CENTER of the new sheet and press Enter: ')
+            q_z = stationary(bus)
+            p_z = forward(q_z, tip=use_tip)[0]
+            z_plane[2] += float(p_z[2] - (z_plane[0] * p_z[0] + z_plane[1] * p_z[1] + z_plane[2]))
+            seed_q = q_z
+
+    margin_mm = float(getattr(args, 'margin', 12.0))
+    grid, recorded_size = corners_from_cam_to_grid(
+        xy_mm, z_plane, dz_mm, seed_q, margin_mm=margin_mm, tip=use_tip,
+    )
+    _save_taught_profile(path, args, mount, use_tip, recorded_size, digest, grid)
+    print(f'Detected sheet drawable area: {recorded_size.round(1).tolist()} mm (overlay saved: {dbg})')
+
+
 def teach(args):
     path=profile_path(args)
     if path.exists(): raise ValueError(f'{path} exists; move the old profile aside before teaching a new mount')
+    mount, tip = _args_tip(args)
+    paper_size = getattr(args, 'paper_size', None)
+    auto_size = getattr(args, 'auto_size', False)
+    quick = getattr(args, 'quick', False)
+    from_cam = getattr(args, 'from_cam', False)
     path.parent.mkdir(parents=True,exist_ok=True)
+    if from_cam:
+        with connection(args.port, args.id) as (_, digest, __):
+            pass
+        _teach_from_cam(args, path, mount, tip, digest)
+        return
     with connection(args.port,args.id) as (bus,digest,limits):
         if any(torque(bus)): raise ValueError('support the arm, then use release before hand teaching')
-        grid=np.empty((2,3,3,5))
-        print('Support the arm. Keep the roll and nib inclination consistent. Follow the nine printed crosses.')
-        for row in range(3):
-            for col in range(3):
-                for level,label in enumerate(['writing contact','8 mm spacer on the same cross']):
-                    input(f'R{row+1}C{col+1}, {label}. Hold still and press Enter: ')
-                    grid[level,row,col]=stationary(bus)
-        check_grid(grid)
+        size_desc = 'auto' if auto_size else f'{resolve_size(paper_size).round(1).tolist()} mm'
+        print(f'Teaching mount={mount} (tip={np.round(tip,2).tolist()} mm, paper={size_desc}). Keep the roll and nib inclination consistent.')
+        if quick:
+            lift_mm = float(getattr(args, 'lift', 8.0))
+            if getattr(args, 'spacer', False):
+                c00, h00 = _prompt_cross_with_spacer(bus, 'R1C1 (far-left)', tip)
+            else:
+                input('R1C1 (far-left), writing contact. Hold still and press Enter: ')
+                c00 = stationary(bus)
+                h00 = None
+            c02 = _prompt_corner_match(bus, 'R1C3 (far-right)', c00)
+            c20 = _prompt_corner_match(bus, 'R3C1 (near-left)', c00)
+            c22 = _prompt_corner_match(bus, 'R3C3 (near-right)', c00)
+            grid = build_quick_grid(c00, h00, c02, c20, c22, tip=tip, size_mm=paper_size, auto_size=auto_size, dz_mm=lift_mm)
+            recorded_size = infer_grid_size(grid, tip=tip) if auto_size else resolve_size(paper_size)
+        else:
+            grid=np.empty((2,3,3,5))
+            for row in range(3):
+                for col in range(3):
+                    label_rc = f'R{row+1}C{col+1}'
+                    while True:
+                        grid[0, row, col], grid[1, row, col] = _prompt_cross_with_spacer(bus, label_rc, tip)
+                        done_count = row * 3 + col + 1
+                        completed = np.array([grid[:, r, c, :] for r in range(3) for c in range(3) if r * 3 + c < done_count])
+                        roll_sp = float(np.ptp(completed[..., 4]))
+                        pitch_sp = float(np.ptp(completed[..., 1:4].sum(axis=-1)))
+                        if roll_sp > 32.0 or pitch_sp > 40.0:
+                            ref_roll = float(grid[0, 0, 0, 4])
+                            ref_pitch = float(grid[0, 0, 0, 1:4].sum())
+                            cur_roll = float(grid[0, row, col, 4])
+                            cur_pitch = float(grid[0, row, col, 1:4].sum())
+                            print(
+                                f'  Retry {label_rc}: wrist angle drifted too far from R1C1 '
+                                f'(roll {cur_roll - ref_roll:+.1f} deg, pitch {cur_pitch - ref_pitch:+.1f} deg; '
+                                f'spread roll={roll_sp:.1f}/32, pitch={pitch_sp:.1f}/40). Match R1C1 hand angle!'
+                            )
+                            continue
+                        print(f'  OK {label_rc}: wrist spread=(roll {roll_sp:.1f} deg, pitch {pitch_sp:.1f} deg)')
+                        break
+            check_grid(grid, tip=tip, size_mm=paper_size, auto_size=auto_size)
+            recorded_size = infer_grid_size(grid, tip=tip) if auto_size else resolve_size(paper_size)
         if np.any(abs(grid)>limits-.5):raise ValueError('a taught point is too close to a motor stop')
-        record={'schema':1,'source':'hand-taught','id':args.id,'color':args.color,'calibration':digest,'grid':grid.tolist()}
-        with path.open('x') as f: json.dump(record,f,indent=1)
-        print('Saved',path)
+        _save_taught_profile(path, args, mount, tip, recorded_size, digest, grid)
 
 
 def hold(bus):
@@ -82,34 +241,85 @@ def hold(bus):
     bus.sync_write('Goal_Position',measured,normalize=False)
 
 
+def _slew_to_start(bus, target_q, rate=30.):
+    if any(bus.read('Operating_Mode', j, normalize=False) != 0 for j in ARM):
+        raise ValueError('configure the follower motors for position control')
+    states = torque(bus)
+    if len(set(states)) != 1:
+        raise ValueError('unexpected mix of enabled and disabled arm joints')
+    input('Make sure the pen is lifted clear above the sheet, then press Enter to move gently to R1C1 hover: ')
+    start_q = stationary(bus)
+    hold(bus)
+    bus.enable_torque(ARM)
+    max_delta = float(np.max(abs(target_q - start_q)))
+    n_steps = max(1, int(np.ceil(max_delta / 0.8)))
+    for step in range(1, n_steps + 1):
+        alpha = step / n_steps
+        goal = start_q + alpha * (target_q - start_q)
+        bus.sync_write('Goal_Position', dict(zip(ARM, goal.tolist())))
+        time.sleep(1.0 / rate)
+    # Keep commanding target_q (don't overwrite Goal_Position with sagged Present_Position) and let 5V servos settle
+    bus.sync_write('Goal_Position', dict(zip(ARM, target_q.tolist())))
+    settle_end = time.monotonic() + 0.6
+    while time.monotonic() < settle_end:
+        if np.max(abs(angles(bus) - target_q)) < 2.0:
+            break
+        time.sleep(1.0 / rate)
+
+
 def follow(bus,q,marks,ids,log,rate=30.):
     current=stationary(bus)
     if np.max(abs(current-q[0]))>3.0:
-        raise ValueError('start with the nib at taught R1C1 hover within 3 degrees of the recorded pose')
+        off = {j: round(float(c - t), 1) for j, c, t in zip(ARM, current, q[0]) if abs(c - t) > 3.0}
+        raise ValueError(
+            f'start with the nib at taught R1C1 hover within 3 degrees of the recorded pose (off={off}; or pass --go-start)'
+        )
     if any(bus.read('Operating_Mode',j,normalize=False)!=0 for j in ARM):
         raise ValueError('configure the follower motors for position control')
     states=torque(bus)
     if len(set(states))!=1:
         raise ValueError('unexpected mix of enabled and disabled arm joints')
-    hold(bus)
+    if not all(states):
+        hold(bus)
     start=time.monotonic()
+    trim = np.zeros(len(ARM), dtype=float)
+    prev_goal = current.copy()
     try:
         bus.enable_torque(ARM)
         for i,target in enumerate(q):
             deadline=time.monotonic()+3.
+            prev_q = None
+            stalled = 0
+            iters = 0
+            trim *= 0.96
             while True:
                 current=angles(bus)
                 error=target-current
                 if np.max(abs(error))>12:
                     raise RuntimeError('arm is too far from the planned path')
-                goal=current+error*min(1.,.8/max(np.max(abs(error)),1e-9))
+                if prev_q is not None and np.max(abs(current - prev_q)) < 0.15:
+                    stalled += 1
+                else:
+                    stalled = 0
+                prev_q = current
+                # Cancel 5V gravity sag whenever a step takes >1 tick so moving strokes stay lifted above the page
+                if iters >= 1:
+                    gain = 0.22 if stalled >= 2 else 0.10
+                    trim = np.clip(trim + gain * error, -5.0, 5.0)
+                step_cap = min(4.5, 0.8 + 0.35 * stalled)
+                aim = (target + trim) - prev_goal
+                goal = prev_goal + aim * min(1.0, step_cap / max(np.max(abs(aim)), 1e-9))
+                prev_goal = goal
                 bus.sync_write('Goal_Position',dict(zip(ARM,goal.tolist())))
                 log.write(json.dumps({'s':round(time.monotonic()-start,3),'point':i,'stroke':int(ids[i]),
                                       'ink':bool(marks[i]),'goal_deg':goal.tolist(),'measured_deg':current.tolist()})+'\n')
                 if time.monotonic()>deadline:
                     raise RuntimeError(f'tracking timeout at point {i}; inspect the sheet before resuming')
                 time.sleep(1/rate)
-                if np.max(abs(error))<.65:break
+                tol = 0.65 if (iters < 15 or i == len(q) - 1) else 0.95
+                if np.max(abs(error)) < tol:
+                    break
+                iters += 1
     finally:
         hold(bus)
 
@@ -119,15 +329,29 @@ def run(args):
     record=json.loads(path.read_text())
     if (record['schema'],record['source'],record['id'],record['color'])!=(1,'hand-taught',args.id,args.color):
         raise ValueError('wrong arm or marker profile')
-    batch=selection(args.color,args.start,args.count,args.mode=='swatch')
-    q,_,marks,ids=trajectory(batch,np.array(record['grid']),air=args.mode=='air')
-    print(f'{len(batch)} strokes, {len(q)} joint targets. From R1C1 hover back to R1C1 hover.')
+    record_mount=record.get('mount','gripper')
+    requested_mount=getattr(args,'mount',None)
+    if requested_mount is not None and requested_mount!=record_mount:
+        raise ValueError(f'{path} was taught for mount={record_mount!r}, not {requested_mount!r}; use a matching --id')
+    if getattr(args,'tip',None) is not None:
+        tip=resolve_tip(tip=args.tip)
+    elif 'tip' in record:
+        tip=np.asarray(record['tip'],dtype=float)
+    else:
+        tip=resolve_tip(record_mount)
+    paper_mm=getattr(args,'paper_size',None) or record.get('paper_mm',None)
+    z_offset_mm = float(getattr(args, 'z_offset', 0.0) or 0.0)
+    batch=selection(args.color,args.start,args.count,args.mode=='swatch',strokes_path=getattr(args,'strokes',None),size_mm=paper_mm)
+    q,_,marks,ids=trajectory(batch,np.array(record['grid']),air=args.mode=='air',tip=tip,size_mm=paper_mm,z_offset_mm=z_offset_mm)
+    print(f'{len(batch)} strokes, {len(q)} joint targets (mount={record_mount}, paper_mm={resolve_size(paper_mm).round(1).tolist()}). From R1C1 hover back to R1C1 hover.')
     print('Starting arm angles in degrees:', dict(zip(ARM, q[0].round(2).tolist())))
     if not args.execute:return
     if not args.port:raise ValueError('provide --port to execute')
     with connection(args.port,args.id) as (bus,digest,limits):
         if record['calibration']!=digest or np.any(abs(q)>limits-.5):
             raise ValueError('motor calibration changed or route exceeds this arm’s calibrated range')
+        if getattr(args, 'go_start', False) and np.max(abs(angles(bus) - q[0])) > 3.0:
+            _slew_to_start(bus, q[0])
         folder=path.parent/'logs';folder.mkdir(exist_ok=True)
         logfile=folder/f'{time.time_ns()}-{args.color}-{args.mode}-{args.start}.jsonl'
         print('Motor log',logfile,flush=True)
@@ -142,3 +366,138 @@ def release(args):
         if not args.supported: raise ValueError('physically support the arm first; then pass --supported')
         bus.disable_torque(ARM)
         print('Five arm joints released. The gripper setting is untouched.')
+
+
+def grip(args):
+    """Tighten (or --open / --release) the SO-101 gripper motor without moving the 5 arm joints."""
+    with connection(args.port, args.id) as (bus, _, __):
+        if getattr(args, 'release', False):
+            bus.write('Torque_Enable', 'gripper', 0, normalize=False)
+            print('Gripper torque disabled.')
+            return
+        cur = float(bus.read('Present_Position', 'gripper'))
+        torque_limit = max(100, min(1000, int(getattr(args, 'torque', 750))))
+        # Re-apply torque ceiling before enabling so LeRobot's 25% overload/50% limit doesn't let the pen slip
+        bus.write('Torque_Enable', 'gripper', 0, normalize=False)
+        bus.write('Max_Torque_Limit', 'gripper', torque_limit, normalize=False)
+        bus.write('Torque_Limit', 'gripper', torque_limit, normalize=False)
+        bus.write('Protection_Current', 'gripper', min(500, max(250, torque_limit // 2)), normalize=False)
+        bus.write('Overload_Torque', 'gripper', 60, normalize=False)
+        if getattr(args, 'pos', None) is not None:
+            target = float(args.pos)
+        elif getattr(args, 'open', False):
+            target = min(100.0, cur + float(getattr(args, 'squeeze', 25.0)))
+        else:
+            target = max(0.0, cur - float(getattr(args, 'squeeze', 6.0)))
+        bus.write('Torque_Enable', 'gripper', 1, normalize=False)
+        bus.write('Goal_Position', 'gripper', float(np.clip(target, 0.0, 100.0)))
+        print(
+            f'Gripper locked tight: present={cur:.1f}% -> goal={target:.1f}% '
+            f'(Max_Torque_Limit={torque_limit}/1000). Arm joints 1..5 unchanged.'
+        )
+
+
+def calibrate_tip(args):
+    """Measure custom tool tip [x, y, z] mm by pivoting on one dot across 4 wrist tilts."""
+    n_poses = getattr(args, 'poses', 4)
+    if n_poses < 3:
+        raise ValueError('need at least 3 pivot poses')
+    with connection(args.port, args.id) as (bus, _, _):
+        if any(torque(bus)):
+            raise ValueError('support the arm, then use release before calibrating tip')
+        poses = []
+        print(f'Keep the pen tip pressed on ONE single dot (R2C2) while tilting/rolling wrist differently for {n_poses} poses.')
+        for k in range(n_poses):
+            input(f'Pivot pose {k+1}/{n_poses}: hold tip on same dot with a new wrist angle and press Enter: ')
+            poses.append(stationary(bus))
+        tip_est, err_mm = fit_tip(poses)
+        rounded = [round(float(v), 2) for v in tip_est]
+        print(f'Measured TIP (mm): {rounded}  (pivot spread residual={err_mm:.2f} mm)')
+        print(f'Pass this to teach/sim: --tip {rounded[0]} {rounded[1]} {rounded[2]}')
+
+
+def calibrate_cam(args):
+    """Calibrate pixel->robot homography & desk Z plane once using 4 detected paper corners."""
+    from .camera import _cv2, capture_frame_rgb, detect_paper_quad, find_so101_camera, live_corner_monitor
+
+    cv2 = _cv2()
+    mount, tip = _args_tip(args)
+    cam_role = getattr(args, 'cam', None) or 'phone'
+    spec = find_so101_camera(explicit_index=getattr(args, 'index', None), cam_role=cam_role)
+    if spec is None:
+        raise RuntimeError('No camera found; pass --index or check aso104.json')
+
+    profile_dir = Path('local') / args.id
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    input(f'Move the arm clear off the white sheet so {spec.name} (/dev/video{spec.index}) sees all 4 corners, then press Enter: ')
+    frame = capture_frame_rgb(spec)
+    dbg = profile_dir / 'cam_calibration_corners.png'
+    px_corners = detect_paper_quad(frame, debug_out=dbg)
+    print(f'Detected 4 corners (C1..C4) — live OpenCV window opening (also saved {dbg})')
+
+    lift_mm = float(getattr(args, 'lift', 8.0))
+    if not (3.0 <= lift_mm <= 16.0):
+        raise ValueError(f'--lift must be 3..16 mm (got {lift_mm:.1f})')
+    use_spacer = bool(getattr(args, 'spacer', False))
+
+    with live_corner_monitor(spec, px_corners) as monitor:
+        with connection(args.port, args.id) as (bus, digest, limits):
+            if any(torque(bus)):
+                raise ValueError('support the arm, then use release before calibrating camera')
+            if use_spacer:
+                c0, h0 = _prompt_cross_with_spacer(
+                    bus,
+                    'C1 (red dot labeled C1)',
+                    tip,
+                    on_phase=lambda phase: monitor.set_step(
+                        0,
+                        'Step 1a: Touch pen tip to yellow C1 dot -> Enter'
+                        if phase == 'contact'
+                        else 'Step 1b: Lift onto 8 mm spacer above C1 -> Enter',
+                    ),
+                )
+                dz_mm, _, _, _ = cross_metrics(c0, h0, tip=tip)
+            else:
+                monitor.set_step(0, 'Step 1/4: Touch pen tip to yellow C1 dot -> Enter')
+                input('C1 (red dot labeled C1), writing contact. Hold still and press Enter: ')
+                c0 = stationary(bus)
+                dz_mm = lift_mm
+            monitor.set_step(1, 'Step 2/4: Touch pen tip to yellow C2 dot -> Enter')
+            c1 = _prompt_corner_match(bus, 'C2 (corner labeled C2)', c0)
+            monitor.set_step(2, 'Step 3/4: Touch pen tip to yellow C3 dot -> Enter')
+            c2 = _prompt_corner_match(bus, 'C3 (corner labeled C3)', c0)
+            monitor.set_step(3, 'Step 4/4: Touch pen tip to yellow C4 dot -> Enter')
+            c3 = _prompt_corner_match(bus, 'C4 (corner labeled C4)', c0)
+
+    corner_qs = np.array([c0, c1, c2, c3], dtype=float)
+    pts_3d = forward(corner_qs, tip=tip)
+    H, _ = cv2.findHomography(px_corners.astype(np.float32), pts_3d[:, :2].astype(np.float32))
+    if H is None:
+        raise RuntimeError('Could not fit camera-to-robot homography')
+    # Fit desk plane Z = a*X + b*Y + c
+    A = np.column_stack([pts_3d[:, :2], np.ones(4)])
+    z_abc, _, _, _ = np.linalg.lstsq(A, pts_3d[:, 2], rcond=None)
+
+    cal_path = profile_dir / 'cam_calibration.json'
+    cal_data = {
+        'schema': 1, 'id': args.id, 'cam_role': cam_role, 'cam_index': spec.index,
+        'mount': mount, 'tip': tip.tolist(), 'calibration': digest,
+        'homography_px_to_xy': H.tolist(), 'z_plane_abc': [float(v) for v in z_abc],
+        'dz_mm': float(dz_mm), 'seed_q': c0.tolist(),
+    }
+    cal_path.write_text(json.dumps(cal_data, indent=1) + '\n')
+    print('Saved camera homography:', cal_path)
+
+    # Also build & save the drawing grid for the current sheet if --color was supplied
+    if getattr(args, 'color', None):
+        out_profile = profile_path(args)
+        if out_profile.exists():
+            backup = out_profile.with_suffix(f'.{int(time.time())}.bak.json')
+            out_profile.rename(backup)
+            print('Backed up old profile to', backup)
+        grid, recorded_size = corners_from_cam_to_grid(
+            pts_3d[:, :2], z_abc, dz_mm, c0, margin_mm=float(getattr(args, 'margin', 12.0)), tip=tip,
+        )
+        if np.any(abs(grid) > limits - 0.5):
+            raise ValueError('sheet corners leave motor calibrated range')
+        _save_taught_profile(out_profile, args, mount, tip, recorded_size, digest, grid)
