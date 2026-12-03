@@ -36,14 +36,19 @@ def scene(tip=None, paper_pos_mm=(285.0, -18.0, -22.5), size_mm=None):
     return tostring(root,encoding='unicode')
 
 
-def run(directory, strokes_path=None, nib_width=6, mount='gripper', pen_extension=70.0, mount_angle=90.0, tip=None, size_mm=None):
+def run(directory, strokes_path=None, nib_width=6, mount='gripper', pen_extension=None, mount_angle=90.0, tip=None, size_mm=None, scale=None, offset_mm=None):
     out=Path(directory)
     out.mkdir(parents=True,exist_ok=True)
     box=resolve_size(size_mm)
     active_tip=resolve_tip(mount,pen_extension,mount_angle,tip)
-    plan=strokes(strokes_path,size_mm=box)
-    grid=virtual_grid(mount=mount,pen_extension_mm=pen_extension,mount_angle=mount_angle,tip=active_tip,size_mm=box)
-    q,_,mark,ids=trajectory(plan,grid,tip=active_tip,size_mm=box)
+    plan=strokes(strokes_path,size_mm=box,scale=scale,offset_mm=offset_mm)
+    try:
+        grid=virtual_grid(mount=mount,pen_extension_mm=pen_extension,mount_angle=mount_angle,tip=active_tip,size_mm=box)
+        q,_,mark,ids=trajectory(plan,grid,tip=active_tip,size_mm=box)
+    except ValueError as exc:
+        # The simulated sheet sits at a fixed spot for each mount; a big sheet can leave its reach.
+        raise ValueError(f'{exc} (simulated {box[0]:.0f} x {box[1]:.0f} mm sheet with mount={mount}: '
+                         'use the mount you draw with, or a smaller --paper-size)') from exc
     xyz_grid=forward(grid.reshape(-1,5),tip=active_tip).reshape(2,3,3,3)
     paper_cx=float(xyz_grid[0,:,:,0].mean())
     paper_cy=float(xyz_grid[0,:,:,1].mean())
@@ -80,11 +85,12 @@ def run(directory, strokes_path=None, nib_width=6, mount='gripper', pen_extensio
     (out/'report.json').write_text(json.dumps(stats,indent=2)+'\n')
     # A GIF uses the simulated nib path for ink and the five simulated joint angles for the side view.
     board=Image.new('RGB',(300,252),'#faf9f5')
+    gif_scale=min((300-24)/box[0],(252-24)/box[1])  # fit any --paper-size, not just 136 x 108 mm
     pen=ImageDraw.Draw(board); snapshots=[]; anchors=set(np.linspace(0,len(q)-1,90,dtype=int))
     chain=forward(q,links=True,tip=active_tip)
     for i in range(len(q)):
         if mark[i] and contact[i]:
-            seg=(xy[i-1:i+1]*2+12).round().astype(int)
+            seg=(xy[i-1:i+1]*gif_scale+12).round().astype(int)
             pen.line([tuple(seg[0]),tuple(seg[1])],INK[plan[ids[i]][0]],width=2)
         if i not in anchors: continue
         frame=Image.new('RGB',(600,252),'#ebeae6');frame.paste(board)

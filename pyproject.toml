@@ -17,4 +17,4 @@ hardware = ["lerobot[feetech] @ https://github.com/huggingface/lerobot/archive/f
 packages = ["portrait"]
 
 [tool.setuptools.package-data]
-portrait = ["strokes.json"]
+portrait = ["strokes.json", "models/*.onnx"]

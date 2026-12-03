@@ -7,3 +7,9 @@ out/
 local/
 .env
 .DS_Store
+
+# Downloaded by `python -m portrait fetch-models` (checksums pinned in portrait/models.py)
+portrait/models/lineart_informative_drawings.onnx
+portrait/models/face_parsing_bisenet_resnet18.onnx
+portrait/models/lineart_informative_drawings_static.onnx
+portrait/models/*.part

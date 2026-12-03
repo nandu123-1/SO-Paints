@@ -28,13 +28,19 @@ def template(path, size_mm=None):
 
 def _add_mount_args(parser, *, mount_default='gripper'):
     parser.add_argument('--mount', default=mount_default, choices=MOUNTS, help='end-effector mount geometry')
-    parser.add_argument('--pen-extension', type=float, default=70.0, help='mm pen tip sticks past bottom of pen-holder sleeve')
+    parser.add_argument('--pen-extension', type=float, default=None, help='mm pen tip sticks past the sleeve bottom (pen-holder default 70; required for gripper-adapter)')
     parser.add_argument('--mount-angle', type=float, default=90.0, help='deg rotation of pen-holder on 4-hole horn (90 = vertical at roll 0)')
     parser.add_argument('--tip', type=float, nargs=3, default=None, metavar=('X', 'Y', 'Z'), help='explicit wrist_roll TIP offset in mm')
 
 
 def _add_paper_arg(parser):
     parser.add_argument('--paper-size', type=float, nargs=2, default=None, metavar=('W_MM', 'H_MM'), help='drawing rectangle width x height in mm (default 136 108)')
+
+
+def _add_layout_args(parser):
+    parser.add_argument('--scale', type=float, default=None, help='drawing size as a fraction of the largest fit, 0.1..1.0 (default 1)')
+    parser.add_argument('--offset', type=float, nargs=2, default=None, metavar=('DX_MM', 'DY_MM'),
+                        help='shift the drawing from the sheet centre: +x toward C3, +y toward R3')
 
 
 def main():
@@ -44,9 +50,12 @@ def main():
     sim = sub.add_parser('sim', help='replay strokes on the MuJoCo follower')
     sim.add_argument('--out', default='out/sim')
     sim.add_argument('--strokes', default=None)
+    sim.add_argument('--id', help='robot ID for a saved drawing job')
+    sim.add_argument('--job', help='simulate a saved drawing job')
     sim.add_argument('--nib-width', type=int, default=6)
     _add_mount_args(sim, mount_default='gripper')
     _add_paper_arg(sim)
+    _add_layout_args(sim)
 
     simbus = sub.add_parser('simbus', help='run the hardware controller against MuJoCo servos')
     simbus.add_argument('--color', required=True, choices=COLORS)
@@ -64,10 +73,19 @@ def main():
     conv = sub.add_parser('convert', help='convert a photo into portrait stroke JSON')
     conv.add_argument('image', type=Path)
     conv.add_argument('--out', type=Path, default=Path('out/custom_strokes.json'))
-    conv.add_argument('--style', default='sketch', choices=('sketch', 'fine', 'marker'))
+    conv.add_argument('--style', default='sketch', choices=('sketch', 'fine', 'marker', 'pro', 'cartoon', 'jensen', 'vectorpd', 'ehsv', 'trace', 'gemini', 'remote', 'pixel'),
+                      help='jensen: caricature cartoon + gray hair hatch + green heart like the bundled Jensen drawing; '
+                           'cartoon: all-black clean cartoon; pro: smooth single-line contours plus sparse hatching; '
+                           'ehsv: HSV brightness + circular-hue edge contours, all black; '
+                           'trace: trace an existing black/green pen-and-ink illustration; '
+                           'pixel: quantized 4-marker pixel art with serpentine fills; '
+                           'remote: stylize via a free Kaggle/Colab GPU notebook URL then trace')
     conv.add_argument('--preview', type=Path, default=None, help='optional 2D stroke preview PNG path')
     conv.add_argument('--max-black', type=int, default=None)
     conv.add_argument('--max-gray', type=int, default=None)
+    conv.add_argument('--pixel-grid', type=int, help='cells along the longer side (8..72, portrait default 28, whole default 48)')
+    conv.add_argument('--pixel-mode', choices=('portrait', 'whole'), help='focus on a face or keep the entire source image')
+    conv.add_argument('--pixel-minutes', type=float, help='target drawing time in minutes (default 35)')
     conv.add_argument('--no-top-title', action='store_true', help='drop top header/text above subject')
     _add_paper_arg(conv)
 
@@ -103,10 +121,31 @@ def main():
     cal_cam.add_argument('--spacer', action='store_true', help='measure lift with physical 8 mm spacer on C1 instead of --lift')
     _add_mount_args(cal_cam, mount_default='gripper')
 
+    sub.add_parser('gui', help='open the desktop control panel (run from the checkout so local/ resolves)')
+    sub.add_parser('fetch-models', help='download the line-art and face-parsing models (about 70 MB, checksums pinned)')
+
+    prog = sub.add_parser('progress', help='list finished strokes per colour from the draw logs')
+    prog.add_argument('--id', required=True)
+    prog.add_argument('--color', choices=COLORS, default=None)
+    prog.add_argument('--strokes', default=None)
+
+    job = sub.add_parser('job', help='save drawing layouts and track progress by physical sheet')
+    job_commands = job.add_subparsers(dest='job_command', required=True)
+    new_job = job_commands.add_parser('create', help='snapshot artwork and page layout')
+    new_job.add_argument('--id', required=True)
+    new_job.add_argument('--name', required=True)
+    new_job.add_argument('--strokes', required=True, type=Path)
+    _add_paper_arg(new_job)
+    _add_layout_args(new_job)
+    job_status = job_commands.add_parser('status', help='show a saved drawing job and its colour progress')
+    job_status.add_argument('--id', required=True)
+    job_status.add_argument('--name', required=True)
+    job_status.add_argument('--color', choices=COLORS)
+
     gp = sub.add_parser('grip', help='tighten (or --open / --release) gripper motor to hold the pen firmly')
     gp.add_argument('--id', required=True)
     gp.add_argument('--port', required=True)
-    gp.add_argument('--squeeze', type=float, default=6.0, help='percentage inward from current jaw position (0..100 scale, default 6.0)')
+    gp.add_argument('--squeeze', type=float, default=None, help='percentage to move from the current jaw position (0..100 scale; default 6 closing, 25 with --open)')
     gp.add_argument('--pos', type=float, default=None, help='explicit target gripper position 0 (closed)..100 (open)')
     gp.add_argument('--torque', type=int, default=750, help='STS3215 Max_Torque_Limit 100..1000 (default 750 = 75%%)')
     gp.add_argument('--open', action='store_true', help='open jaws outward instead of squeezing')
@@ -126,20 +165,24 @@ def main():
             p.add_argument('--lift', type=float, default=8.0, help='pen lift height in mm for --quick (default 8.0)')
             p.add_argument('--spacer', action='store_true', help='include physical 8 mm spacer on R1C1 during --quick')
             p.add_argument('--from-cam', action='store_true', help='auto-detect paper corners & size using calibrated overhead camera')
-            p.add_argument('--cam', choices=('phone', 'wrist', 'auto'), default='phone')
+            p.add_argument('--cam', choices=('phone', 'wrist', 'auto'), help='camera role (defaults to the calibrated role)')
             p.add_argument('--index', type=int, default=None)
             p.add_argument('--margin', type=float, default=12.0, help='mm inset inside detected paper edges (--from-cam)')
             p.add_argument('--touch-z', action='store_true', help='re-touch center of new sheet to update Z height (--from-cam)')
+            p.add_argument('--replace', action='store_true', help='back up an existing profile for this colour and teach a new one')
         if name == 'release':
             p.add_argument('--supported', action='store_true')
         if name == 'run':
+            p.add_argument('--job', help='use the artwork, layout and logs of a saved drawing job')
             p.add_argument('--mode', required=True, choices=['air', 'swatch', 'draw'])
-            p.add_argument('--start', type=int, default=0)
+            p.add_argument('--start', type=int, default=None, help='zero-based stroke index within the colour (default 0)')
+            p.add_argument('--resume', action='store_true', help='start at the first stroke with no finished motor path in this colour\'s draw logs')
             p.add_argument('--count', type=int, default=1)
             p.add_argument('--execute', action='store_true')
             p.add_argument('--go-start', action='store_true', help='gently slew from current pose to R1C1 hover before drawing')
             p.add_argument('--z-offset', type=float, default=0.0, help='vertical Z offset in mm (+ raises nib, - lowers nib)')
             p.add_argument('--strokes', default=None)
+            _add_layout_args(p)
 
     args = cli.parse_args()
     try:
@@ -147,6 +190,9 @@ def main():
             template(args.out, size_mm=args.paper_size)
         elif args.command == 'sim':
             from .sim import run
+            if args.job:
+                from .jobs import load
+                load(args.id, args.job).apply(args)
             run(
                 args.out,
                 strokes_path=args.strokes,
@@ -156,6 +202,8 @@ def main():
                 mount_angle=args.mount_angle,
                 tip=args.tip,
                 size_mm=args.paper_size,
+                scale=args.scale,
+                offset_mm=args.offset,
             )
         elif args.command == 'simbus':
             from .simbus import run
@@ -171,8 +219,23 @@ def main():
                 keep_top_title=not args.no_top_title,
                 preview_path=args.preview,
                 size_mm=args.paper_size,
+                pixel_grid=args.pixel_grid,
+                pixel_mode=args.pixel_mode,
+                pixel_minutes=args.pixel_minutes,
             )
             print(json.dumps({'out': str(args.out), **counts}))
+        elif args.command == 'fetch-models':
+            from .models import fetch
+            fetch()
+        elif args.command == 'gui':
+            from .gui import main as gui_main
+            gui_main()
+        elif args.command == 'progress':
+            from .progress import report
+            report(args)
+        elif args.command == 'job':
+            from . import jobs
+            (jobs.create if args.job_command == 'create' else jobs.report)(args)
         elif args.command == 'cam':
             from .camera import run_cam_cli
             run_cam_cli(args)

@@ -12,15 +12,18 @@ ORIGINS = [
 ]
 LIMITS = np.array([[-110,110],[-100,100],[-96.8,96.8],[-95,95],[-157,162.7]])
 # Nominal mounted tips in the wrist-roll (gripper) link frame, in mm.
-MOUNTS = ('gripper', 'pen-holder')
+MOUNTS = ('gripper', 'pen-holder', 'gripper-adapter')
 TIP = np.array([-10., -107.5, -137.])
 PEN_HOLDER_SLEEVE_CENTER_Z = 34.0
 PEN_HOLDER_SLEEVE_HALF_H = 15.0
+# cad/build_so101_gripper_pen_adapter.py: pen axis parallel to the fingers, sleeve mouth at this Z.
+GRIPPER_ADAPTER_PEN_XY = (0.0, 34.0)
+GRIPPER_ADAPTER_SLEEVE_BOTTOM_Z = -107.1
 _FOLLOWER_GRIPPER_OFFSET_Y = -0.218214
 _FOLLOWER_GRIPPER_OFFSET_Z = 0.949706
 
 
-def resolve_tip(mount='gripper', pen_extension_mm=70.0, mount_angle=90.0, tip=None):
+def resolve_tip(mount='gripper', pen_extension_mm=None, mount_angle=90.0, tip=None):
     """Return the 3D tool tip offset [x, y, z] in mm in the wrist_roll link frame."""
     if tip is not None:
         arr = np.asarray(tip, dtype=float)
@@ -30,6 +33,7 @@ def resolve_tip(mount='gripper', pen_extension_mm=70.0, mount_angle=90.0, tip=No
     if mount == 'gripper':
         return TIP.copy()
     if mount == 'pen-holder':
+        pen_extension_mm = 70.0 if pen_extension_mm is None else pen_extension_mm
         if not np.isfinite(pen_extension_mm) or pen_extension_mm <= 0:
             raise ValueError('pen_extension_mm must be positive')
         reach = PEN_HOLDER_SLEEVE_HALF_H + float(pen_extension_mm)
@@ -39,6 +43,13 @@ def resolve_tip(mount='gripper', pen_extension_mm=70.0, mount_angle=90.0, tip=No
             reach * np.cos(rad) + _FOLLOWER_GRIPPER_OFFSET_Y,
             -PEN_HOLDER_SLEEVE_CENTER_Z + _FOLLOWER_GRIPPER_OFFSET_Z,
         ], dtype=float)
+    if mount == 'gripper-adapter':
+        if pen_extension_mm is None:
+            # The pen-holder's 70 mm default would put the nib ~50 mm past a typical 15-30 mm adapter setup.
+            raise ValueError('pass --pen-extension: mm the pen sticks out of the adapter sleeve (or --tip)')
+        if not np.isfinite(pen_extension_mm) or pen_extension_mm <= 0:
+            raise ValueError('pen_extension_mm must be positive')
+        return np.array([*GRIPPER_ADAPTER_PEN_XY, GRIPPER_ADAPTER_SLEEVE_BOTTOM_Z - float(pen_extension_mm)])
     raise ValueError(f'unknown mount {mount!r}; expected one of {MOUNTS}')
 
 

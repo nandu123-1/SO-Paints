@@ -3,7 +3,7 @@ import json
 import os
 import tempfile
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -81,7 +81,8 @@ class Reproduction(unittest.TestCase):
         q=virtual_grid()[1,0,0];bus=RecordingBus(q,frozen=True)
         import itertools
         clock=itertools.count(0,.2)
-        with patch('portrait.hardware.time.sleep'),patch('portrait.hardware.time.monotonic',side_effect=lambda:next(clock)),self.assertRaisesRegex(RuntimeError,'timeout'):
+        with patch('portrait.hardware.time.sleep'),patch('portrait.hardware.time.monotonic',side_effect=lambda:next(clock)),\
+             self.assertRaisesRegex(RuntimeError,'timeout at point 1 \\(shoulder_pan \\+4.0 deg.*lead cap'):
             hardware.follow(bus,np.stack([q,q+4]),[False,True],[-1,0],StringIO())
         np.testing.assert_allclose(list(bus.writes[-1].values()),q)
 
@@ -170,6 +171,10 @@ class Reproduction(unittest.TestCase):
                     start=0, count=1, execute=False, strokes=None, mount='gripper', tip=None,
                 )
                 with self.assertRaisesRegex(ValueError, 'was taught for mount'):
+                    hardware.run(run_bad)
+                run_bad.mount = 'pen-holder'
+                run_bad.tip = (pen_tip + [0, 0, 2]).tolist()
+                with self.assertRaisesRegex(ValueError, 'was taught with tip'):
                     hardware.run(run_bad)
             finally:
                 os.chdir(old_cwd)
@@ -444,6 +449,7 @@ class Reproduction(unittest.TestCase):
 
                 cal_file = Path('local/aso_cam/cam_calibration.json')
                 self.assertTrue(cal_file.is_file())
+                self.assertEqual(json.loads(cal_file.read_text())['frame_size_px'], [640, 480])
                 self.assertTrue(Path('local/aso_cam/black.json').is_file())
 
                 # Now place a smaller white notebook page on desk and teach --from-cam (0 physical touches!)
@@ -463,6 +469,20 @@ class Reproduction(unittest.TestCase):
                     paper_size=None, auto_size=True, quick=False, from_cam=True,
                     cam='phone', index=6, margin=8.0, touch_z=False,
                 )
+                moved_pen = SimpleNamespace(**{**vars(teach_args), 'tip': (true_tip + [0, 0, 2]).tolist()})
+                with patch('portrait.hardware.connection', fake_conn), \
+                     self.assertRaisesRegex(ValueError, 'different pen position'):
+                    hardware.teach(moved_pen)
+                wrong_spec = camera.CameraSpec(index=6, name='Other camera', width=640, height=480, fps=30, fourcc=None)
+                with patch('portrait.camera.find_so101_camera', return_value=wrong_spec), \
+                     patch('portrait.hardware.connection', fake_conn), \
+                     self.assertRaisesRegex(ValueError, 'camera index changed'):
+                    hardware.teach(teach_args)
+                with patch('portrait.camera.find_so101_camera', return_value=fake_spec), \
+                     patch('portrait.camera.capture_frame_rgb', return_value=small_frame[::2, ::2]), \
+                     patch('portrait.hardware.connection', fake_conn), patch('builtins.input', return_value=''), \
+                     self.assertRaisesRegex(ValueError, 'camera frame size changed'):
+                    hardware.teach(teach_args)
                 with patch('portrait.camera.find_so101_camera', return_value=fake_spec), \
                      patch('portrait.camera.capture_frame_rgb', return_value=small_frame), \
                      patch('portrait.hardware.connection', fake_conn), \
@@ -607,7 +627,376 @@ class Reproduction(unittest.TestCase):
         q_draw, _, _, _ = trajectory(batch, g, air=False, z_offset_mm=0.0)
         q_lifted, _, _, _ = trajectory(batch, g, air=False, z_offset_mm=6.0)
         dz = forward(q_lifted, tip=TIP)[:, 2] - forward(q_draw, tip=TIP)[:, 2]
-        np.testing.assert_allclose(dz, 6.0, atol=0.05)
+        _, uvh_draw, _, _ = trajectory(batch, g, air=False)
+        level = np.isin(uvh_draw[:, 2], (0.0, 1.0))  # pen-up points hold the wrist, so only levels shift rigidly
+        np.testing.assert_allclose(dz[level], 6.0, atol=0.05)
+
+
+class PenUp(unittest.TestCase):
+    def test_lift_keeps_wrist_at_contact_until_hover_and_leaves_the_page_upward(self):
+        from portrait.model import forward
+        q, uvh, marks, _ = trajectory(selection('black', 0, 2), virtual_grid())
+        h = uvh[:, 2]
+        ends = np.flatnonzero(marks[:-1] & ~marks[1:])
+        self.assertTrue(len(ends))
+        for k in ends:
+            lift = k + 1
+            self.assertGreater(h[lift], 0.0)
+            self.assertEqual(q[lift, 3], q[k, 3])
+            nib = forward(q[[k, lift]], tip=TIP)
+            self.assertGreater(nib[1, 2] - nib[0, 2], 1.0)
+
+    def test_simulated_lift_does_not_drag_the_nib(self):
+        import io
+        import json
+        from portrait import simbus
+        from portrait.model import forward
+        grid = virtual_grid()
+        q, _, marks, ids = trajectory(selection('black', 0, 6), grid)
+        bus = simbus.MujocoBus(q[0], grid=grid)
+        log = io.StringIO()
+        simbus.follow(bus, q, marks, ids, log)
+        rows = [json.loads(line) for line in log.getvalue().splitlines()]
+        M = np.array([r['measured_after_deg'] for r in rows])
+        nib = forward(M)
+        ink = np.array([r['ink'] for r in rows])
+        force = np.array([r['normal_force_n'] for r in rows])
+        stroke = np.array([r['stroke'] for r in rows])
+        drags = []
+        for s in range(6):
+            idx = np.flatnonzero(stroke == s)
+            inked = idx[ink[idx]]
+            on_paper = idx[(idx > inked[-1]) & (force[idx] > 0)]
+            if len(on_paper):
+                drags.append(np.linalg.norm(nib[on_paper[-1], :2] - nib[inked[-1], :2]))
+        # Before the wrist hold the nib slid ~5 mm on every lift in this simulation.
+        self.assertLess(max(drags, default=0.0), 2.0)
+
+
+class GripperAdapter(unittest.TestCase):
+    def test_adapter_pen_stands_upright_and_reaches_the_page(self):
+        from portrait.model import forward
+        for extension in (10.0, 25.0, 40.0):
+            tip = resolve_tip('gripper-adapter', pen_extension_mm=extension)
+            np.testing.assert_allclose(tip, [0.0, 34.0, -107.1 - extension])
+            grid = virtual_grid(mount='gripper-adapter', pen_extension_mm=extension)
+            q = grid[0, 1, 1]
+            nib, above = forward(q[None], tip=tip)[0], forward(q[None], tip=tip + [0, 0, 20])[0]
+            # The pen axis runs along the gripper fingers, so it must point straight down at the sheet.
+            np.testing.assert_allclose((above - nib) / 20.0, [0, 0, 1], atol=1e-3)
+            trajectory(selection('black', 0, 3), grid, tip=tip)
+
+
+class ControlPanel(unittest.TestCase):
+    def test_panel_builds_the_same_cli_commands(self):
+        from portrait import gui
+        base={'id':'arm','port':'/dev/ttyACM0','color':'gray','strokes':'out/x.json','mode':'draw',
+              'start':'7','count':'5','z_offset':'-1.5','resume':False,'go_start':True,'execute':True}
+        cmd=gui.run_command(base)[3:]
+        self.assertEqual(cmd,['portrait','run','--id','arm','--color','gray','--mode','draw','--count','5','--port','/dev/ttyACM0',
+                              '--strokes','out/x.json','--start','7','--z-offset','-1.5','--go-start','--execute'])
+        placed=gui.run_command({**base,'size_pct':'60','dx':'10','dy':'-5'})
+        self.assertEqual(placed[placed.index('--scale'):placed.index('--scale')+5],['--scale','0.6','--offset','10.0','-5.0'])
+        self.assertNotIn('--scale',gui.run_command({**base,'mode':'swatch','size_pct':'60'}))
+        resumed=gui.run_command({**base,'resume':True,'z_offset':'0','execute':False,'go_start':False})
+        self.assertIn('--resume',resumed);self.assertNotIn('--start',resumed)
+        self.assertNotIn('--execute',resumed);self.assertNotIn('--z-offset',resumed)
+        swatch=gui.run_command({**base,'mode':'swatch','resume':True})
+        self.assertNotIn('--resume',swatch);self.assertNotIn('--start',swatch)
+        # every generated command must parse with the real CLI
+        from portrait import __main__ as cli
+        with patch('sys.argv',['portrait',*resumed[4:]]),patch('portrait.hardware.run') as run:
+            cli.main()
+        self.assertTrue(run.call_args[0][0].resume)
+
+
+class ReviewFindings(unittest.TestCase):
+    """Regressions for the independent review of the resume, GUI and adapter work."""
+    def test_adapter_needs_an_explicit_pen_extension(self):
+        with self.assertRaisesRegex(ValueError,'pen-extension'):
+            resolve_tip('gripper-adapter')
+        np.testing.assert_allclose(resolve_tip('pen-holder'),resolve_tip('pen-holder',pen_extension_mm=70.0))
+
+    def test_hold_survives_a_second_ctrl_c(self):
+        import signal
+        class InterruptingBus(RecordingBus):
+            def sync_read(self,name,motors,**kwargs):
+                os.kill(os.getpid(),signal.SIGINT)  # a panicked second Stop lands mid-hold
+                return super().sync_read(name,motors,**kwargs)
+        bus=InterruptingBus(virtual_grid()[1,0,0])
+        with self.assertRaises(KeyboardInterrupt):
+            hardware.hold(bus)
+        self.assertEqual(len(bus.writes),1)  # the hold was written before the deferred interrupt
+        self.assertIs(signal.getsignal(signal.SIGINT),signal.default_int_handler)
+
+    def test_grip_squeeze_zero_is_respected(self):
+        class GripBus(RecordingBus):
+            def read(self,name,joint,**kwargs):
+                return 40.0 if name=='Present_Position' else 1
+            def write(self,name,joint,value,**kwargs):
+                self.writes.append((name,value))
+        bus=GripBus(virtual_grid()[1,0,0])
+        @contextmanager
+        def fake_conn(port,robot_id):
+            yield bus,'d',np.full(5,180.0)
+        with patch('portrait.hardware.connection',fake_conn),redirect_stdout(StringIO()):
+            hardware.grip(SimpleNamespace(id='a',port='p',release=False,open=True,pos=None,squeeze=0.0,torque=750))
+            hardware.grip(SimpleNamespace(id='a',port='p',release=False,open=True,pos=None,squeeze=None,torque=750))
+        goals=[v for n,v in bus.writes if n=='Goal_Position']
+        self.assertEqual(goals,[40.0,65.0])
+
+    def test_legacy_logs_are_not_credited_to_converted_files(self):
+        from portrait import progress
+        with tempfile.TemporaryDirectory() as robot:
+            path=Path(robot)/'new.json'
+            path.write_text(json.dumps([{'color':'black','label':f'black-{i:03d}','points':[[.1*i,.5],[.1*i+.05,.5]]} for i in range(4)]))
+            (Path(robot)/'logs').mkdir()
+            rows=[{'mode':'draw','colour':'black','start':0,'labels':[f'black-{i:03d}' for i in range(4)]},  # no digest
+                  {'s':9.0,'point':40,'stroke':-1,'ink':False,'goal_deg':[0]*5,'measured_deg':[0]*5}]
+            (Path(robot)/'logs/1-black-draw-0.jsonl').write_text(''.join(json.dumps(r)+'\n' for r in rows))
+            state=progress.status(robot,'black',str(path))
+            self.assertEqual((state['done'],state['next']),([],0))
+            self.assertIn('older log(s) that do not record their strokes file',progress.describe(state))
+            # The same log is trusted for the packaged strokes only when its labels match them.
+            info=progress.batch(Path(robot)/'logs/1-black-draw-0.jsonl')
+            self.assertEqual((info['done'],info['stopped'],info['completed']),(4,None,False))
+            text=progress.describe({'color':'black','total':4,'done':[0,1,2,3],'next':None,'labels':info['labels'],
+                                    'last':info,'skipped':[],'legacy_skipped':[]})
+            self.assertIn('every stroke finished; stopped on the return to hover',text)
+
+    def test_panel_passes_mount_to_teach_and_sim(self):
+        from portrait import gui
+        s={'id':'arm','port':'/dev/ttyACM0','color':'black','strokes':'','mount':'gripper-adapter','pen_extension':'22','quick':True}
+        self.assertEqual(gui.teach_command(s)[-6:],['black','--mount','gripper-adapter','--pen-extension','22.0','--quick'])
+        self.assertEqual(gui.sim_command(s)[-4:],['--mount','gripper-adapter','--pen-extension','22.0'])
+        self.assertEqual(gui.sim_command(s,[199.62,176.32])[-3:],['--paper-size','199.62','176.32'])
+
+    def test_upload_picture_makes_fresh_strokes_files(self):
+        from portrait import gui
+        with tempfile.TemporaryDirectory() as root:
+            first=gui.picture_out('/photos/My Pic (1).JPG',root)
+            self.assertEqual(first,Path(root)/'My_Pic_1'/'strokes.json')
+            first.parent.mkdir()
+            self.assertEqual(gui.picture_out('/photos/My Pic (1).JPG',root).parent.name,'My_Pic_1-2')
+            image=Path(root)/'face.png'
+            img=Image.new('RGB',(200,240),'white');d=ImageDraw.Draw(img)
+            d.ellipse((50,40,150,170),outline='black',width=5);d.line((70,200,130,200),fill='black',width=5)
+            img.save(image)
+            out=gui.picture_out(image,root)
+            cmd=gui.convert_command(image,out,'marker',60,[136,108])
+            with patch('sys.argv',['portrait',*cmd[4:]]),redirect_stdout(StringIO()):
+                __import__('portrait.__main__',fromlist=['main']).main()
+            data=json.loads(out.read_text())
+            self.assertTrue(data and all(s['color'] in ('black','gray') for s in data))
+            self.assertTrue(out.with_name('preview.png').is_file())
+
+
+class Layout(unittest.TestCase):
+    def test_scale_and_offset_place_the_drawing_inside_the_sheet(self):
+        from portrait.path import strokes
+        full=np.concatenate([xy for _,_,xy in strokes()])
+        half=np.concatenate([xy for _,_,xy in strokes(scale=0.5,offset_mm=[20,-10])])
+        size=lambda a:(a.max(0)-a.min(0))*[136,108]
+        np.testing.assert_allclose(size(half),size(full)*0.5)
+        np.testing.assert_allclose((half.max(0)+half.min(0))/2*[136,108],(full.max(0)+full.min(0))/2*[136,108]+[20,-10],atol=1e-9)
+        with self.assertRaisesRegex(ValueError,'leaves the taught sheet'):
+            strokes(offset_mm=[0,30])
+        with self.assertRaisesRegex(ValueError,'scale must be'):
+            strokes(scale=1.5)
+
+    def test_resume_keeps_the_layout_of_the_last_batch(self):
+        grid=virtual_grid()
+        @contextmanager
+        def fake_conn(port,robot_id):
+            yield RecordingBus(grid[1,0,0]),'digest-abc',np.full(5,180.0)
+        with tempfile.TemporaryDirectory() as directory:
+            old_cwd=Path.cwd()
+            try:
+                os.chdir(directory)
+                Path('local/arm').mkdir(parents=True)
+                Path('local/arm/black.json').write_text(json.dumps({'schema':1,'source':'hand-taught','id':'arm','color':'black',
+                    'mount':'gripper','tip':TIP.tolist(),'paper_mm':[136,108],'calibration':'digest-abc','grid':grid.tolist()}))
+                args=lambda **kw:SimpleNamespace(**{'id':'arm','port':'/dev/null','color':'black','mode':'draw','start':None,'count':2,
+                    'execute':True,'strokes':None,'mount':None,'tip':None,'resume':True,'scale':0.5,'offset':[10.0,5.0],**kw})
+                with patch('portrait.hardware.connection',fake_conn),patch('portrait.hardware.time.sleep'),redirect_stdout(StringIO()):
+                    hardware.run(args())
+                    with self.assertRaisesRegex(ValueError,'same --scale/--offset'):
+                        hardware.run(args(scale=0.6))
+                    second=args();hardware.run(second)
+                self.assertEqual(second.start,2)
+                header=json.loads(sorted(Path('local/arm/logs').glob('*.jsonl'))[-1].read_text().splitlines()[0])
+                self.assertEqual(header['layout'],{'scale':0.5,'offset_mm':[10.0,5.0]})
+            finally:
+                os.chdir(old_cwd)
+
+
+class TeachNewSheet(unittest.TestCase):
+    def test_replace_backs_up_and_restores_on_abort(self):
+        grid=virtual_grid()
+        corners=iter([grid[0,0,0],grid[0,0,2],grid[0,2,0],grid[0,2,2]])
+        @contextmanager
+        def fake_conn(port,robot_id):
+            yield RecordingBus(grid[0,0,0]),'digest-abc',np.full(5,180.0)
+        with tempfile.TemporaryDirectory() as directory:
+            old_cwd=Path.cwd()
+            try:
+                os.chdir(directory)
+                Path('local/arm').mkdir(parents=True)
+                Path('local/arm/black.json').write_text('{"old": true}')
+                args=lambda **kw:SimpleNamespace(**{'id':'arm','port':'/dev/null','color':'black','mount':'gripper','pen_extension':None,
+                    'mount_angle':90.0,'tip':None,'paper_size':None,'auto_size':True,'quick':True,'lift':8.0,'spacer':False,
+                    'from_cam':False,'replace':True,**kw})
+                with patch('portrait.hardware.connection',fake_conn),patch('builtins.input',return_value=''),redirect_stdout(StringIO()):
+                    with self.assertRaisesRegex(ValueError,'pass --replace'):
+                        hardware.teach(args(replace=False))
+                    with patch('portrait.hardware.stationary',side_effect=KeyboardInterrupt),self.assertRaises(KeyboardInterrupt):
+                        hardware.teach(args())
+                    self.assertEqual(json.loads(Path('local/arm/black.json').read_text()),{'old':True})  # restored
+                    with patch('portrait.hardware.stationary',side_effect=lambda _b:next(corners)):
+                        hardware.teach(args())
+                saved=json.loads(Path('local/arm/black.json').read_text())
+                self.assertTrue(saved['profile_id'])
+                np.testing.assert_allclose(saved['paper_mm'],[136,108],atol=0.5)  # measured from the corners
+                self.assertEqual(len(list(Path('local/arm').glob('black.*.bak.json'))),1)
+            finally:
+                os.chdir(old_cwd)
+
+    def test_panel_paper_teach_command(self):
+        from portrait import gui
+        cmd=gui.paper_corners_command({'id':'arm','port':'/dev/ttyACM0','color':'black','mount':'gripper','pen_extension':''})
+        self.assertEqual(cmd[3:],['portrait','teach','--id','arm','--port','/dev/ttyACM0','--color','black','--mount','gripper',
+                                  '--quick','--auto-size','--replace'])
+
+
+class ResumeFromLogs(unittest.TestCase):
+    def test_progress_uses_the_active_profile_and_last_layout(self):
+        from portrait import progress
+
+        with tempfile.TemporaryDirectory() as directory:
+            robot = Path(directory)
+            profile = robot / 'black.json'
+            logs = robot / 'logs'
+            logs.mkdir()
+            labels = [stroke[1] for stroke in selection('black', 0, 3)]
+
+            def completed(index, profile_id, layout):
+                header = {
+                    'mode': 'draw', 'colour': 'black', 'start': index, 'labels': [labels[index]],
+                    'profile_id': profile_id, 'layout': layout,
+                }
+                (logs / f'{index}-black-draw-{index}.jsonl').write_text(json.dumps(header) + '\n{"completed":true}\n')
+
+            profile.write_text('{"profile_id":"active"}')
+            completed(0, 'previous', None)
+            completed(1, 'active', None)
+            layout = {'scale': 0.5, 'offset_mm': [0, 0]}
+            completed(2, 'active', layout)
+            state = progress.status(robot, 'black')
+            self.assertEqual(state['done'], [2])
+            self.assertEqual(state['next'], 0)
+            self.assertEqual(len(state['other_profiles']), 1)
+            self.assertEqual(len(state['other_layouts']), 1)
+            profile.write_text('{"profile_id":"retaught"}')
+            self.assertEqual(progress.status(robot, 'black')['done'], [])
+
+    def test_progress_counts_only_strokes_the_arm_moved_past(self):
+        from portrait import progress
+        labels=[s[1] for s in selection('black',0,153)]
+        def log(robot,name,start,count,last=None,completed=False,mode='draw'):
+            folder=Path(robot)/'logs';folder.mkdir(parents=True,exist_ok=True)
+            rows=[{'mode':mode,'colour':'black','start':start,'labels':labels[start:start+count]}]
+            if last is not None:
+                rows.append({'s':1.0,'point':last[0],'stroke':last[1],'ink':False,'goal_deg':[0]*5,'measured_deg':[0]*5})
+            text='\n'.join(json.dumps(r) for r in rows)+'\n'
+            if completed:text+='{"completed":true}\n'
+            (folder/f'{name}-black-{mode}-{start}.jsonl').write_text(text+'{"s": 2.0, "poi')  # cut-off final line
+        with tempfile.TemporaryDirectory() as robot:
+            log(robot,'1',0,1,(5,0),completed=True)  # stroke 0 finished
+            log(robot,'2',1,5,(40,3))                # strokes 1..3 finished, stopped in local stroke 3
+            log(robot,'3',20,2,(0,-1))               # timed out on the approach: nothing finished
+            log(robot,'4',30,1,(9,-1),mode='air')    # rehearsal never counts as drawn
+            state=progress.status(robot,'black')
+            self.assertEqual(state['done'],[0,1,2,3])
+            self.assertEqual(state['next'],4)
+            self.assertEqual((state['last']['start'],state['last']['stopped']),(20,None))
+            self.assertIn('4/153',progress.describe(state))
+            log(robot,'5',4,149,(77,-1))             # reached the final return after every stroke
+            with redirect_stdout(StringIO()), self.assertRaisesRegex(ValueError,'logged as finished'):
+                progress.resume_start(robot,'black')
+
+    def test_progress_tells_converted_files_apart_and_keeps_stop_reason(self):
+        from portrait import progress
+        from portrait.path import strokes_digest
+        with tempfile.TemporaryDirectory() as robot:
+            mine,other=Path(robot)/'mine.json',Path(robot)/'other.json'
+            # convert names strokes black-000, black-001... in every file, so labels collide
+            for path,y in ((mine,.2),(other,.7)):
+                path.write_text(json.dumps([{'color':'black','label':f'black-{i:03d}','points':[[.1*i,y],[.1*i+.05,y]]} for i in range(4)]))
+            folder=Path(robot)/'logs';folder.mkdir()
+            def log(name,path,count,completed,stop=None):
+                rows=[{'mode':'draw','colour':'black','start':0,'labels':[f'black-{i:03d}' for i in range(count)],
+                       'strokes':str(path),'strokes_sha256':strokes_digest(path)},
+                      {'s':1.0,'point':3,'stroke':count-1,'ink':True,'goal_deg':[0]*5,'measured_deg':[0]*5}]
+                if stop:rows.append({'stopped':'RuntimeError','reason':stop})
+                if completed:rows.append({'completed':True})
+                (folder/f'{name}-black-draw-0.jsonl').write_text(''.join(json.dumps(r)+'\n' for r in rows))
+            log('1',other,4,True)
+            log('2',mine,2,False,stop='tracking timeout at point 3')
+            state=progress.status(robot,'black',str(mine))
+            self.assertEqual(state['done'],[0])
+            self.assertEqual(len(state['skipped']),1)
+            self.assertIn('reason: RuntimeError: tracking timeout',progress.describe(state))
+            self.assertEqual(progress.describe(progress.status(robot,'green',str(mine))),'green: this strokes file has no green strokes')
+
+    def test_run_logs_why_a_batch_stopped(self):
+        grid=virtual_grid()
+        @contextmanager
+        def fake_conn(port,robot_id):
+            yield RecordingBus(grid[1,0,0]),'digest-abc',np.full(5,180.0)
+        with tempfile.TemporaryDirectory() as directory:
+            old_cwd=Path.cwd()
+            try:
+                os.chdir(directory)
+                Path('local/arm').mkdir(parents=True)
+                Path('local/arm/black.json').write_text(json.dumps({'schema':1,'source':'hand-taught','id':'arm','color':'black',
+                    'mount':'gripper','tip':TIP.tolist(),'paper_mm':[136,108],'calibration':'digest-abc','grid':grid.tolist()}))
+                args=SimpleNamespace(id='arm',port='/dev/null',color='black',mode='draw',start=0,count=1,execute=True,
+                                     strokes=None,mount=None,tip=None)
+                with patch('portrait.hardware.connection',fake_conn),patch('portrait.hardware.follow',side_effect=KeyboardInterrupt),\
+                     redirect_stdout(StringIO()),self.assertRaises(KeyboardInterrupt):
+                    hardware.run(args)
+                rows=[json.loads(l) for l in next(Path('local/arm/logs').glob('*.jsonl')).read_text().splitlines()]
+                self.assertEqual(len(rows[0]['strokes_sha256']),64)
+                self.assertEqual(rows[-1]['stopped'],'KeyboardInterrupt')
+            finally:
+                os.chdir(old_cwd)
+
+    def test_run_resume_picks_start_and_clips_count(self):
+        grid=virtual_grid()
+        bus=RecordingBus(grid[1,0,0])
+        @contextmanager
+        def fake_conn(port,robot_id):
+            yield bus,'digest-abc',np.full(5,180.0)
+        with tempfile.TemporaryDirectory() as directory:
+            old_cwd=Path.cwd()
+            try:
+                os.chdir(directory)
+                Path('local/arm').mkdir(parents=True)
+                Path('local/arm/gray.json').write_text(json.dumps({'schema':1,'source':'hand-taught','id':'arm','color':'gray',
+                    'mount':'gripper','tip':TIP.tolist(),'paper_mm':[136,108],'calibration':'digest-abc','grid':grid.tolist()}))
+                args=lambda **kw:SimpleNamespace(**{'id':'arm','port':'/dev/null','color':'gray','mode':'draw','start':None,
+                    'count':30,'execute':True,'strokes':None,'mount':None,'tip':None,'resume':True,**kw})
+                with patch('portrait.hardware.connection',fake_conn),patch('portrait.hardware.time.sleep'),redirect_stdout(StringIO()):
+                    first=args(count=3);hardware.run(first)
+                    second=args();hardware.run(second)
+                    with self.assertRaisesRegex(ValueError,'either --start or --resume'):
+                        hardware.run(args(start=2))
+                    with self.assertRaisesRegex(ValueError,'logged as finished'):
+                        hardware.run(args())
+                self.assertEqual((first.start,first.count),(0,3))
+                self.assertEqual((second.start,second.count),(3,25))
+            finally:
+                os.chdir(old_cwd)
 
 
 class SafetyMargins(unittest.TestCase):

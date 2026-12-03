@@ -86,7 +86,8 @@ def load_so101_camera_profile(
         data = json.loads(profile_path.read_text(encoding='utf-8'))
     except (OSError, json.JSONDecodeError):
         return None
-    cams = data.get('cameras', [])
+    raw = data.get('cameras')
+    cams = [c for c in (raw.values() if isinstance(raw, dict) else (raw or [])) if isinstance(c, dict)]
     if cam_role == 'phone':
         for cam in cams:
             name = str(cam.get('name', '')).lower()
@@ -245,8 +246,17 @@ class CameraCaptureThread:
     def _loop(self) -> None:
         cv2 = _cv2()
         last_t = time.perf_counter()
-        while not self._stop.is_set() and self._cap is not None:
-            ok, bgr = self._cap.read()
+        cap = self._cap
+        try:
+            self._read_frames(cv2, cap, last_t)
+        finally:
+            # Released here, by the reading thread, so stop() never frees it under a blocked read().
+            if cap is not None:
+                cap.release()
+
+    def _read_frames(self, cv2, cap, last_t) -> None:
+        while not self._stop.is_set() and cap is not None:
+            ok, bgr = cap.read()
             if not ok or bgr is None:
                 time.sleep(0.01)
                 continue
@@ -269,9 +279,9 @@ class CameraCaptureThread:
         self._stop.set()
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=1.5)
-        if self._cap is not None:
-            self._cap.release()
-            self._cap = None
+        if self._thread is None and self._cap is not None:
+            self._cap.release()  # never started: nothing else owns it
+        self._cap = None
 
 
 def capture_frame_rgb(spec: CameraSpec, *, timeout_s: float = 4.0):
@@ -319,12 +329,14 @@ def detect_paper_quad(rgb_frame, *, debug_out: Path | None = None):
     pts = main_cnt.reshape(-1, 2).astype(np.float64)
 
     box = cv2.boxPoints(cv2.minAreaRect(main_cnt))
-    s = box.sum(axis=1)
-    diff = np.diff(box, axis=1)[:, 0]
-    ordered_box = [box[np.argmin(s)], box[np.argmin(diff)], box[np.argmax(s)], box[np.argmax(diff)]]
+    # Walk the corners around the centre, starting top-left. Sorting by x+y and x-y tied at 45 degrees
+    # and paired opposite corners.
+    centre = box.mean(axis=0)
+    box = box[np.argsort(np.arctan2(box[:, 1] - centre[1], box[:, 0] - centre[0]))]
+    start = int(np.argmin(box.sum(axis=1)))
+    ordered_box = [box[(start + k) % 4] for k in range(4)]
 
     lines = []
-    vis = bgr.copy()
     for idx in range(4):
         a, b = ordered_box[idx], ordered_box[(idx + 1) % 4]
         edge_v = b - a

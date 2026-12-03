@@ -101,6 +101,15 @@ Built on top of the original SO-101 follower workflow:
   .venv/bin/python -m portrait convert photo.jpg --style sketch --out out/my_sketch.json --preview out/my_sketch.png
   .venv/bin/python -m portrait sim --mount pen-holder --strokes out/my_sketch.json --nib-width 2 --out out/sim_my_sketch
   ```
+- **Pixel Art Style (`--style pixel`)**:
+  **Portrait** crops around a detected face. **Whole** keeps the composition and uses ink coverage to retain thin outlines and colour accents. Both use the four supported markers and blank paper. Grid size is adjustable from 8 to 72 cells on the long edge. The defaults are 28 for portrait and 48 for whole. The drawing-time estimate defaults to a 35-minute target and excludes marker swaps and registration.
+  ```sh
+  .venv/bin/python -m portrait convert assets/simulation.png --style pixel --pixel-mode whole \
+    --pixel-grid 72 --pixel-minutes 38 --out out/roscon-demo/strokes.json --preview out/roscon-demo/preview.png
+  .venv/bin/python -m portrait job create --id roscon-demo --name jensen-pixel --strokes out/roscon-demo/strokes.json
+  .venv/bin/python -m portrait sim --id roscon-demo --job jensen-pixel --nib-width 10 --out out/roscon-demo/sim
+  ```
+  [ROSCon pixel-art preview](assets/roscon-pixel.png)
 - **USB Camera & Auto Paper Detection (`portrait cam`, `calibrate-cam`, `teach --from-cam`)**: named camera roles (`--cam phone|wrist`) come from a LeRobot robot JSON, by default `~/.cache/huggingface/lerobot/robots/aso104.json`; point `PORTRAIT_CAM_PROFILE` at your own file or pass `--index N`. `calibrate-cam` rejects corner touches that do not form a flat rectangle. Add `--touch-z` to `teach --from-cam` whenever the board, sheet stack or pen changed.
   ```sh
   .venv/bin/python -m portrait cam --list
@@ -112,3 +121,9 @@ Built on top of the original SO-101 follower workflow:
   .venv/bin/python -m portrait teach         --id aso104 --port /dev/ttyACM0 --color black --mount gripper --tip 57.53 12.88 -130.26 --from-cam
   .venv/bin/python -m portrait teach         --id aso104 --port /dev/ttyACM0 --color black --mount gripper --tip 57.53 12.88 -130.26 --auto-size --quick
   ```
+
+## Save a drawing job
+
+In the desktop panel, upload or select artwork, set its size and position, then click **Save job**. **Open job** restores the planned drawing and per-colour progress. The job owns a copy of the strokes and the chosen page layout. Use a separate job for each physical sheet.
+
+For a live demo, create the job with your calibrated follower ID and leave the sheet fixed across marker changes. Teach each marker against the same registration crosses. Use **Simulate**, then rehearse in air and check a swatch before the first drawing batch. [Drawing job commands and marker changes](docs/hardware.md#saved-drawing-jobs)

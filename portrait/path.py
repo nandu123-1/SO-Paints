@@ -29,22 +29,57 @@ def infer_grid_size(grid, tip=None):
     return resolve_size([w_mm, h_mm])
 
 
-def strokes(strokes_path=None, size_mm=None):
+def _strokes_text(strokes_path=None):
+    return Path(strokes_path).read_text() if strokes_path else files('portrait').joinpath('strokes.json').read_text()
+
+
+def strokes_digest(strokes_path=None):
+    """SHA-256 of a strokes file. Converted files reuse labels like black-000, so labels alone cannot tell them apart."""
+    import hashlib
+    return hashlib.sha256(_strokes_text(strokes_path).encode()).hexdigest()
+
+
+def resolve_layout(scale=None, offset_mm=None):
+    """Return (scale, [dx, dy] mm): drawing size as a fraction of the largest fit, and its shift from centre.
+
+    The offset follows the page: +x toward column C3, +y toward row R3 (right and down in the GUI preview).
+    """
+    s = 1.0 if scale is None else float(scale)
+    if not np.isfinite(s) or not 0.1 <= s <= 1.0:
+        raise ValueError('scale must be 0.1..1.0 (fraction of the largest drawing that fits the sheet)')
+    off = np.zeros(2) if offset_mm is None else np.asarray(offset_mm, dtype=float)
+    if off.shape != (2,) or not np.isfinite(off).all():
+        raise ValueError('offset must be 2 finite mm values (dx dy)')
+    return s, off
+
+
+def strokes(strokes_path=None, size_mm=None, scale=None, offset_mm=None):
     box = resolve_size(size_mm)
     margin = np.minimum(10.0, box * 0.10)
-    raw_text = Path(strokes_path).read_text() if strokes_path else files('portrait').joinpath('strokes.json').read_text()
-    raw = json.loads(raw_text)
+    raw_text = _strokes_text(strokes_path)
+    # Strokes need two points; an empty file (a blank picture) places nothing instead of crashing.
+    raw = [s for s in json.loads(raw_text) if len(s.get('points', [])) >= 2]
+    if not raw:
+        return []
     scale_xy = np.array([1., 1.]) if strokes_path else np.array([.9, 1.])
     paths = [np.array(s['points'], float) * scale_xy for s in raw]
     all_xy = np.concatenate(paths)
     lo, hi = all_xy.min(axis=0), all_xy.max(axis=0)
     span = np.maximum(hi - lo, 1e-6)
-    scale = np.min((box - margin) / span)
-    return [(s['color'], s['label'], ((xy - (lo + hi) / 2) * scale + box / 2) / box)
-            for s, xy in zip(raw, paths)]
+    fraction, offset = resolve_layout(scale, offset_mm)
+    scale = np.min((box - margin) / span) * fraction
+    centre = box / 2 + offset
+    placed = [(s['color'], s['label'], ((xy - (lo + hi) / 2) * scale + centre) / box)
+              for s, xy in zip(raw, paths)]
+    # The taught grid is only measured inside the sheet; extrapolating past it is unverified motion.
+    half = span * scale / 2
+    overflow = float(np.max(np.r_[half - centre, centre + half - box]))
+    if overflow > 1e-6:
+        raise ValueError(f'drawing leaves the taught sheet by {overflow:.1f} mm; reduce the scale or the offset')
+    return placed
 
 
-def virtual_grid(mount='gripper', pen_extension_mm=70.0, mount_angle=90.0, tip=None, size_mm=None):
+def virtual_grid(mount='gripper', pen_extension_mm=None, mount_angle=90.0, tip=None, size_mm=None):
     box = resolve_size(size_mm)
     active_tip = resolve_tip(mount, pen_extension_mm, mount_angle, tip)
     uvh = np.array([[u,v,h] for h in (0,1) for v in (0,.5,1) for u in (0,.5,1)])
@@ -52,6 +87,11 @@ def virtual_grid(mount='gripper', pen_extension_mm=70.0, mount_angle=90.0, tip=N
     if mount == 'gripper' and (tip is None or np.allclose(active_tip, TIP)):
         cx, cy, cz = 285.0, -18.0, -22.0
         seed = np.array([0., -22., 45., 37., 0.])
+    elif mount == 'gripper-adapter':
+        # Pen parallel to the roll axis: a 90 deg pitch sum stands it upright. Roll -30 at 220 mm
+        # keeps >=16 deg of joint margin for 10..40 mm pen extensions.
+        cx, cy, cz = 220.0, 0.0, -22.0
+        seed = np.array([0., -5., 45., 50., -30.])
     else:
         cx, cy, cz = 260.0, 0.0, 0.0
         roll = ((90.0 - float(mount_angle) + 180.0) % 360.0) - 180.0 if mount == 'pen-holder' else 0.0
@@ -137,6 +177,8 @@ def trajectory(selected, grid, air=False, tip=None, size_mm=None, auto_size=Fals
     def segment(end, mark, i):
         start = pts[-1]
         distance = np.linalg.norm((end - start) * [*box, LIFT])
+        if distance == 0:
+            return  # a repeated point would only add an idle controller tick
         count = max(1, int(np.ceil(distance / 2.5)))
         pts.extend(np.linspace(start, end, count + 1)[1:]); marks.extend([mark] * count); ids.extend([i] * count)
     low = 1.0 if air else 0.
@@ -149,9 +191,22 @@ def trajectory(selected, grid, air=False, tip=None, size_mm=None, auto_size=Fals
     segment(HOME, False, -1)
     uvh = np.asarray(pts)
     q = inverse(interpolate(xyz_grid, uvh), interpolate(grid, uvh), tip=tip)
-    if np.max(abs(np.diff(q, axis=0))) > 12:
+    marks = np.array(marks)
+    # Pen-up: under gravity the shoulder and elbow lag about a degree while the light wrist reaches
+    # its goal at once, and with the nib far below the wrist that turn alone slid the pencil 2-5 mm
+    # along the page, leaving a tail at every stroke end. Keep the wrist at its contact angle until
+    # the hover point, so the first motion off the paper is upward. (Solving pan/shoulder/elbow for
+    # an exactly vertical lift was worse: it needs larger shoulder moves, and a lagging shoulder
+    # then slides the nib before it rises.)
+    h = uvh[:, 2]
+    for k in np.flatnonzero(marks[:-1] & ~marks[1:]) + 1:
+        j = k
+        while j < len(q) and 0 < h[j] < 1 and h[j] > h[j - 1]:
+            q[j, 3] = q[k - 1, 3]
+            j += 1
+    if len(q) > 1 and np.max(abs(np.diff(q, axis=0))) > 12:
         raise ValueError('discontinuous joint solution; re-teach the grid')
-    return q, uvh, np.array(marks), np.array(ids)
+    return q, uvh, marks, np.array(ids)
 
 
 def build_quick_grid(c_r1c1, h_r1c1, c_r1c3, c_r3c1, c_r3c3, *, tip=None, size_mm=None, auto_size=False, dz_mm=None):
@@ -244,11 +299,11 @@ def corners_from_cam_to_grid(
     return grid, infer_grid_size(grid, tip=tip)
 
 
-def selection(color, start, count, swatch=False, strokes_path=None, size_mm=None):
+def selection(color, start, count, swatch=False, strokes_path=None, size_mm=None, scale=None, offset_mm=None):
     if color not in COLORS: raise ValueError('unknown marker')
     if swatch:
         return [(color,'registration dash',np.array([[.46,.50],[.54,.50]]))]
-    stage=[s for s in strokes(strokes_path, size_mm=size_mm) if s[0]==color]
+    stage=[s for s in strokes(strokes_path, size_mm=size_mm, scale=scale, offset_mm=offset_mm) if s[0]==color]
     if start<0 or count<1 or start+count>len(stage):
         raise ValueError(f'{color} has {len(stage)} strokes; start is zero-based and count must fit')
     return stage[start:start+count]

@@ -1,10 +1,13 @@
 """Locally taught SO-101 follower path. Hardware imports occur only for USB commands."""
 import hashlib
 import json
+import signal
+import threading
 import time
 from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
+from uuid import uuid4
 import numpy as np
 from .model import JOINTS, fit_tip, forward, resolve_tip
 from .path import (
@@ -13,8 +16,10 @@ from .path import (
     corners_from_cam_to_grid,
     cross_metrics,
     infer_grid_size,
+    resolve_layout,
     resolve_size,
     selection,
+    strokes_digest,
     trajectory,
 )
 
@@ -23,6 +28,9 @@ ARM=list(JOINTS)
 # (~1.65 deg) plus the stiction deadband (~1.5 deg) or upward moves stall; it still halves the
 # ~8 deg an uncapped trim reached against a blocked nib.
 MAX_LEAD=4.0
+# Largest joint shortfall (deg) an ink point may end with once the arm has stopped: the page holding
+# the nib up is ~1 deg here; more than that is a blocked arm and must time out.
+PAPER_SHORTFALL=1.5
 
 
 @contextmanager
@@ -74,7 +82,7 @@ def _args_tip(args):
     mount = getattr(args, 'mount', None) or 'gripper'
     tip = resolve_tip(
         mount=mount,
-        pen_extension_mm=getattr(args, 'pen_extension', 70.0),
+        pen_extension_mm=getattr(args, 'pen_extension', None),
         mount_angle=getattr(args, 'mount_angle', 90.0),
         tip=getattr(args, 'tip', None),
     )
@@ -123,6 +131,7 @@ def _prompt_corner_match(bus, label_rc, ref_q):
 def _save_taught_profile(path, args, mount, tip, recorded_size, digest, grid, source='hand-taught'):
     record = {
         'schema': 1, 'source': source, 'id': args.id, 'color': args.color,
+        'profile_id': uuid4().hex,
         'mount': mount, 'tip': tip.tolist(), 'paper_mm': np.round(recorded_size, 2).tolist(),
         'calibration': digest, 'grid': grid.tolist(),
     }
@@ -141,13 +150,29 @@ def _teach_from_cam(args, path, mount, tip, digest):
     if cal.get('calibration') != digest:
         raise ValueError('motor calibration changed; re-run calibrate-cam')
 
+    saved_tip = resolve_tip(tip=cal['tip'])
+    saved_mount = cal.get('mount', 'gripper')
+    has_tip = getattr(args, 'tip', None) is not None or (
+        mount != 'gripper' and getattr(args, 'pen_extension', None) is not None
+    )
+    if mount != saved_mount and not has_tip:
+        raise ValueError(f'camera calibration used mount={saved_mount}; supply the new --tip or re-run calibrate-cam')
+    use_tip = tip if has_tip else saved_tip
+    touch_z = getattr(args, 'touch_z', False)
+    if (mount != saved_mount or np.max(abs(use_tip - saved_tip)) > 0.5) and not touch_z:
+        raise ValueError('camera calibration used a different pen position; pass --touch-z to teach the new height')
+
     cam_role = getattr(args, 'cam', None) or cal.get('cam_role', 'phone')
     spec = find_so101_camera(explicit_index=getattr(args, 'index', None), cam_role=cam_role)
     if spec is None:
         raise RuntimeError('No camera found for --from-cam')
+    if 'cam_index' in cal and spec.index != cal['cam_index']:
+        raise ValueError('camera index changed; re-run calibrate-cam')
 
     input('Move the arm clear off the white sheet so the overhead camera can see all 4 corners, then press Enter: ')
     frame = capture_frame_rgb(spec)
+    if 'frame_size_px' in cal and list(frame.shape[1::-1]) != cal['frame_size_px']:
+        raise ValueError('camera frame size changed; re-run calibrate-cam')
     dbg = path.parent / 'last_cam_paper.png'
     px_corners = detect_paper_quad(frame, debug_out=dbg)
 
@@ -159,9 +184,8 @@ def _teach_from_cam(args, path, mount, tip, digest):
     z_plane = list(cal['z_plane_abc'])
     dz_mm = float(cal['dz_mm'])
     seed_q = np.asarray(cal['seed_q'], dtype=float)
-    use_tip = np.asarray(cal['tip'], dtype=float) if getattr(args, 'tip', None) is None else tip
 
-    if not getattr(args, 'touch_z', False):
+    if not touch_z:
         print('Note: reusing the desk height from calibrate-cam. If the board, sheet stack or pen changed, '
               'rerun with --touch-z before drawing.')
     else:
@@ -184,7 +208,24 @@ def _teach_from_cam(args, path, mount, tip, digest):
 
 def teach(args):
     path=profile_path(args)
-    if path.exists(): raise ValueError(f'{path} exists; move the old profile aside before teaching a new mount')
+    backup=None
+    if path.exists():
+        if not getattr(args,'replace',False):
+            raise ValueError(f'{path} exists; pass --replace to back it up and teach a new sheet or mount')
+        backup=path.with_suffix(f'.{time.strftime("%Y%m%d-%H%M%S")}.bak.json')
+        path.rename(backup)
+        print(f'Backed up the old profile to {backup}')
+    try:
+        _teach(args,path)
+    except BaseException:
+        # A teach stopped half way leaves no new profile; put the old one back so drawing still works.
+        if backup is not None and not path.exists():
+            backup.rename(path)
+            print(f'Teach did not finish; restored {path}')
+        raise
+
+
+def _teach(args,path):
     mount, tip = _args_tip(args)
     paper_size = getattr(args, 'paper_size', None)
     auto_size = getattr(args, 'auto_size', False)
@@ -244,8 +285,23 @@ def teach(args):
 
 
 def hold(bus):
-    measured=bus.sync_read('Present_Position',ARM,normalize=False,num_retry=1)
-    bus.sync_write('Goal_Position',measured,normalize=False)
+    # A second Ctrl-C (or a double-clicked GUI Stop) arriving here would abort the hold and leave the
+    # servos chasing the last goal, up to MAX_LEAD ahead. Defer SIGINT until the hold is written.
+    deferred=[]
+    main=threading.current_thread() is threading.main_thread()
+    previous=signal.signal(signal.SIGINT,lambda *_a:deferred.append(True)) if main else None
+    try:
+        measured=bus.sync_read('Present_Position',ARM,normalize=False,num_retry=1)
+        bus.sync_write('Goal_Position',measured,normalize=False)
+    finally:
+        if main:
+            signal.signal(signal.SIGINT,previous)
+    if deferred:
+        # Deliver the deferred Ctrl-C now that the pose is held; SIG_IGN means it was meant to be dropped.
+        if callable(previous):
+            previous(signal.SIGINT,None)
+        elif previous==signal.SIG_DFL:
+            signal.raise_signal(signal.SIGINT)
 
 
 def _slew_to_start(bus, target_q, rate=30.):
@@ -285,8 +341,19 @@ def _slew_to_start(bus, target_q, rate=30.):
         raise
 
 
+def settled(bus,attempts=12):
+    """stationary(), allowing ~2 s for a just-slewed, powered arm to stop ringing."""
+    for attempt in range(attempts):
+        try:
+            return stationary(bus)
+        except ValueError:
+            if attempt==attempts-1:
+                raise
+
+
 def follow(bus,q,marks,ids,log,rate=30.):
-    current=stationary(bus)
+    # Right after --go-start the servos are still settling; a single 0.15 s check failed every first batch.
+    current=settled(bus)
     if np.max(abs(current-q[0]))>3.0:
         off = {j: round(float(c - t), 1) for j, c, t in zip(ARM, current, q[0]) if abs(c - t) > 3.0}
         raise ValueError(
@@ -322,7 +389,9 @@ def follow(bus,q,marks,ids,log,rate=30.):
                 prev_q = current
                 # Cancel 5V gravity sag whenever a step takes >1 tick so moving strokes stay lifted above the page
                 trim_before = trim.copy()
-                if iters >= 1:
+                # Not on ink points: the paper blocks the nib, so the integrator only wound trim into the
+                # sheet, pressing harder and pushing the nib sideways until stiction let go (the shake).
+                if iters >= 1 and not marks[i]:
                     gain = 0.22 if stalled >= 2 else 0.10
                     trim = np.clip(trim + gain * error, -5.0, 5.0)
                 step_cap = min(4.5, 0.8 + 0.35 * stalled)
@@ -342,10 +411,18 @@ def follow(bus,q,marks,ids,log,rate=30.):
                 log.write(json.dumps({'s':round(time.monotonic()-start,3),'point':i,'stroke':int(ids[i]),
                                       'ink':bool(marks[i]),'goal_deg':goal.tolist(),'measured_deg':current.tolist()})+'\n')
                 if time.monotonic()>deadline:
-                    raise RuntimeError(f'tracking timeout at point {i}; inspect the sheet before resuming')
+                    blocked = ', '.join(f'{j} {e:+.1f} deg' for j, e in zip(ARM, goal - current) if abs(e) > 1.0)
+                    hint = f' ({blocked} commanded past the measured angle, {MAX_LEAD:g} deg lead cap: blocked, snagged or under-torqued)' if blocked else ''
+                    raise RuntimeError(f'tracking timeout at point {i}{hint}; inspect the sheet before resuming')
                 time.sleep(1/rate)
                 tol = 0.65 if (iters < 15 or i == len(q) - 1) else 0.95
                 if np.max(abs(error)) < tol:
+                    break
+                # Without trim a nib resting on the paper may stay short of the goal; once the goal has
+                # arrived and the arm has stopped, move on instead of waiting for the timeout. Only for a
+                # paper-sized shortfall: a blocked or frozen arm still times out.
+                if (marks[i] and stalled >= 2 and np.max(abs(error)) < PAPER_SHORTFALL
+                        and not saturated.any() and np.allclose(goal, target + trim)):
                     break
                 iters += 1
     finally:
@@ -357,19 +434,52 @@ def run(args):
     record=json.loads(path.read_text())
     if (record['schema'],record['source'],record['id'],record['color'])!=(1,'hand-taught',args.id,args.color):
         raise ValueError('wrong arm or marker profile')
+    job_dir=path.parent
+    profile_id=record.get('profile_id','')
+    if getattr(args,'job',None):
+        from .jobs import load, profile_key
+        job=load(args.id,args.job)
+        job.apply(args)
+        job_dir=job.directory
+        profile_id=profile_key(record)
+        if not np.allclose(job.paper_mm,resolve_size(record.get('paper_mm')),rtol=0.0,atol=1.0):
+            raise ValueError('marker profile paper size differs from the job; teach the marker on the job sheet')
+        bound=job.logged_profile(args.color)
+        if bound and bound!=profile_id and args.mode!='swatch':
+            raise ValueError('the taught profile changed for this job colour; restore that profile or start a new job')
     record_mount=record.get('mount','gripper')
     requested_mount=getattr(args,'mount',None)
     if requested_mount is not None and requested_mount!=record_mount:
         raise ValueError(f'{path} was taught for mount={record_mount!r}, not {requested_mount!r}; use a matching --id')
-    if getattr(args,'tip',None) is not None:
-        tip=resolve_tip(tip=args.tip)
-    elif 'tip' in record:
-        tip=np.asarray(record['tip'],dtype=float)
+    if 'tip' in record:
+        tip=resolve_tip(tip=record['tip'])
     else:
         tip=resolve_tip(record_mount)
+    requested_tip=getattr(args,'tip',None)
+    pen_extension=getattr(args,'pen_extension',None)
+    if requested_tip is not None or pen_extension is not None:
+        asked=resolve_tip(record_mount,pen_extension,getattr(args,'mount_angle',90.0),tip=requested_tip)
+        if np.max(abs(asked-tip))>0.5:
+            raise ValueError(f'{path} was taught with tip {tip.tolist()} mm; requested tip is {asked.round(1).tolist()} mm. '
+                             'Re-teach with --replace after moving the pen.')
     paper_mm=getattr(args,'paper_size',None) or record.get('paper_mm',None)
     z_offset_mm = float(getattr(args, 'z_offset', 0.0) or 0.0)
-    batch=selection(args.color,args.start,args.count,args.mode=='swatch',strokes_path=getattr(args,'strokes',None),size_mm=paper_mm)
+    scale=getattr(args,'scale',None)
+    offset=getattr(args,'offset',None)
+    fraction,shift=resolve_layout(scale,offset)
+    layout={'scale':fraction,'offset_mm':shift.tolist()}
+    resume=getattr(args,'resume',False) or (job_dir!=path.parent and args.mode=='draw' and getattr(args,'start',None) is None)
+    if resume:
+        if args.mode=='swatch':raise ValueError('--resume applies to draw and air batches')
+        if getattr(args,'start',None) is not None:raise ValueError('pass either --start or --resume')
+        from .progress import resume_start
+        args.start,stop=resume_start(job_dir,args.color,getattr(args,'strokes',None),
+                                      profile_id=profile_id,layout=layout)
+        args.count=min(args.count,stop-args.start)
+    elif getattr(args,'start',None) is None:
+        args.start=0
+    batch=selection(args.color,args.start,args.count,args.mode=='swatch',strokes_path=getattr(args,'strokes',None),size_mm=paper_mm,
+                    scale=None if args.mode=='swatch' else scale,offset_mm=None if args.mode=='swatch' else offset)
     q,_,marks,ids=trajectory(batch,np.array(record['grid']),air=args.mode=='air',tip=tip,size_mm=paper_mm,z_offset_mm=z_offset_mm)
     print(f'{len(batch)} strokes, {len(q)} joint targets (mount={record_mount}, paper_mm={resolve_size(paper_mm).round(1).tolist()}). From R1C1 hover back to R1C1 hover.')
     print('Starting arm angles in degrees:', dict(zip(ARM, q[0].round(2).tolist())))
@@ -380,12 +490,20 @@ def run(args):
             raise ValueError('motor calibration changed or route exceeds this arm’s calibrated range')
         if getattr(args, 'go_start', False) and np.max(abs(angles(bus) - q[0])) > 3.0:
             _slew_to_start(bus, q[0])
-        folder=path.parent/'logs';folder.mkdir(exist_ok=True)
+        folder=job_dir/'logs';folder.mkdir(exist_ok=True)
         logfile=folder/f'{time.time_ns()}-{args.color}-{args.mode}-{args.start}.jsonl'
         print('Motor log',logfile,flush=True)
+        strokes_path=getattr(args,'strokes',None)
         with logfile.open('x',buffering=1) as log:
-            log.write(json.dumps({'mode':args.mode,'colour':args.color,'start':args.start,'labels':[s[1] for s in batch]})+'\n')
-            follow(bus,q,marks,ids,log)
+            log.write(json.dumps({'mode':args.mode,'colour':args.color,'start':args.start,'labels':[s[1] for s in batch],
+                                  'strokes':strokes_path,'strokes_sha256':strokes_digest(strokes_path),'layout':layout,
+                                  'profile_id':profile_id})+'\n')
+            try:
+                follow(bus,q,marks,ids,log)
+            except BaseException as exc:
+                # Ctrl-C, a serial fault and a tracking timeout look identical in the motor trace; keep the reason.
+                log.write(json.dumps({'stopped':type(exc).__name__,'reason':str(exc)})+'\n')
+                raise
             log.write('{"completed":true}\n')
 
 
@@ -408,9 +526,11 @@ def grip(args):
         if getattr(args, 'pos', None) is not None:
             target = float(args.pos)
         elif getattr(args, 'open', False):
-            target = min(100.0, cur + float(getattr(args, 'squeeze', 25.0)))
+            squeeze = getattr(args, 'squeeze', None)
+            target = min(100.0, cur + float(25.0 if squeeze is None else squeeze))
         else:
-            target = max(0.0, cur - float(getattr(args, 'squeeze', 6.0)))
+            squeeze = getattr(args, 'squeeze', None)
+            target = max(0.0, cur - float(6.0 if squeeze is None else squeeze))
         target = float(np.clip(target, 0.0, 100.0))
         holding = bool(bus.read('Torque_Enable', 'gripper', normalize=False))
         if holding:
@@ -560,6 +680,7 @@ def calibrate_cam(args):
     cal_path = profile_dir / 'cam_calibration.json'
     cal_data = {
         'schema': 1, 'id': args.id, 'cam_role': cam_role, 'cam_index': spec.index,
+        'frame_size_px': list(frame.shape[1::-1]),
         'mount': mount, 'tip': tip.tolist(), 'calibration': digest,
         'homography_px_to_xy': H.tolist(), 'z_plane_abc': [float(v) for v in z_abc],
         'dz_mm': float(dz_mm), 'seed_q': c0.tolist(),
@@ -570,13 +691,14 @@ def calibrate_cam(args):
     # Also build & save the drawing grid for the current sheet if --color was supplied
     if getattr(args, 'color', None):
         out_profile = profile_path(args)
-        if out_profile.exists():
-            backup = out_profile.with_suffix(f'.{int(time.time())}.bak.json')
-            out_profile.rename(backup)
-            print('Backed up old profile to', backup)
+        # Build and check the grid before touching the old profile, so a failure leaves it in place.
         grid, recorded_size = corners_from_cam_to_grid(
             pts_3d[:, :2], z_abc, dz_mm, c0, margin_mm=float(getattr(args, 'margin', 12.0)), tip=tip,
         )
         if np.any(abs(grid) > limits - 0.5):
             raise ValueError('sheet corners leave motor calibrated range')
+        if out_profile.exists():
+            backup = out_profile.with_suffix(f'.{int(time.time())}.bak.json')
+            out_profile.rename(backup)
+            print('Backed up old profile to', backup)
         _save_taught_profile(out_profile, args, mount, tip, recorded_size, digest, grid)
