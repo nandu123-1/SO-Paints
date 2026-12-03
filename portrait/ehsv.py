@@ -226,6 +226,7 @@ def ehsv_portrait_paths(
     max_black: int = 240,
     size_mm=None,
     face=None,
+    detail: bool = False,
 ) -> tuple[list[list[list[float]]], list[list[list[float]]]]:
     """Convert BGR portrait image into clean single-colour ('black') arm-ready stroke polylines."""
     cv2 = _cv2()
@@ -282,10 +283,12 @@ def ehsv_portrait_paths(
     if len(fg_vals) == 0 and len(feat_vals) == 0:
         return [], []
 
-    broad_high = max(12.0, min(22.0, float(np.percentile(fg_vals, 72)))) if len(fg_vals) else 15.0
+    broad_percentile = 64 if detail else 72
+    broad_high = max(10.5 if detail else 12.0, min(22.0, float(np.percentile(fg_vals, broad_percentile)))) if len(fg_vals) else 15.0
     broad_low = max(6.5, 0.45 * broad_high)
 
-    feat_high = max(14.0, min(24.0, float(np.percentile(feat_vals, 74)))) if len(feat_vals) else 16.0
+    feat_percentile = 65 if detail else 74
+    feat_high = max(12.5 if detail else 14.0, min(24.0, float(np.percentile(feat_vals, feat_percentile)))) if len(feat_vals) else 16.0
     feat_low = max(6.8, 0.44 * feat_high)
 
     # Suppress internal hair curls and dark-fabric texture while keeping outer contours crisp
@@ -400,7 +403,7 @@ def ehsv_portrait_paths(
         dark_body = cv2.subtract(cv2.erode(dark_body, erode_kern), guard)
         dark_body = _keep_broad_regions(dark_body, min_area_px=28.0 * (px_per_mm ** 2))
 
-        spacing_px = max(8, int(math.ceil(2.75 * px_per_mm)))
+        spacing_px = max(8, int(math.ceil((2.25 if detail else 2.75) * px_per_mm)))
         min_hatch_px = max(12.0, 4.30 * px_per_mm)
 
         for mask_h, angle in ((dark_hair, 32.0), (dark_body, -38.0)):
@@ -411,7 +414,8 @@ def ehsv_portrait_paths(
                     hatch_polys.append([p0, p1])
 
     cleaned_black.sort(key=lambda pw: pw[1] * math.sqrt(_poly_arc_mm(pw[0])), reverse=True)
-    contour_budget = max_black if not hatch_polys else max(max_black - min(85, len(hatch_polys)), int(max_black * 0.65))
+    hatch_allowance = min(125 if detail else 85, len(hatch_polys))
+    contour_budget = max(max_black - hatch_allowance, int(max_black * 0.65))
     kept_black_mm = [pts for pts, _ in cleaned_black[:contour_budget]]
     contour_norm = [mm_to_norm(pts) for pts in kept_black_mm]
 

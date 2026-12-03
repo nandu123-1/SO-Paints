@@ -19,7 +19,26 @@ lerobot-calibrate --robot.type=so101_follower --robot.port="$PORT" --robot.id="$
 
 **Upload picture → strokes…** converts a photo or drawing with `convert`, using the chosen style, line limit and the profile's sheet size. It writes a new `out/<name>/strokes.json` and `preview.png`, and never overwrites an earlier file, because logs are tied to the file they drew. The panel then loads the new file for drawing from stroke 0. Check the preview, optionally simulate, and run an air batch before ticking **Move the arm**. Converting needs the vision extra: `pip install -e '.[vision]'`.
 
-Choose **pixel** to enable the pixel options. **Portrait** crops around the subject and defaults to 28 cells. **Whole** keeps all of the composition and defaults to 48 cells. Use 64–72 cells with a finer nib for small details. **Minutes** sets the approximate motor-time target. Transparent areas of the image become blank paper.
+Choose **pixel** to enable the pixel options. In High quality, **Portrait** crops around the subject and defaults to 40 cells. **Whole** keeps the composition and defaults to 64 cells. Use a finer nib for small cells. **Minutes** sets the approximate motor-time target. The default is 45 minutes in High and 35 in Standard. Transparent areas of the image become blank paper.
+
+### Conversion quality
+
+`convert --quality high` is the default. Use the preview at your intended paper size to judge spacing before drawing. The estimate reports motor time and varies by image.
+
+| Style | High-quality rendering |
+| --- | --- |
+| Sketch | Finer pencil lines and light gray tonal strokes, with tighter hair detail in the local fallback |
+| Fine | Local contrast around facial features, finer line tracing, and more hair and fabric detail |
+| Marker | Single centrelines for broad strokes and a denser gray pass in jacket midtones |
+| Pro | Fainter contour detail, more precise curves, and closer hatching in dark regions |
+| Cartoon | Closer single-colour hatching in deep shadows and clothing |
+| Jensen | Denser green heart and gray hair hatching, with finer jacket contours |
+| EHSV | Finer facial edges from brightness and hue, with deeper black shading |
+| Trace | Higher-resolution centreline tracing and distinct black, green, gray, and orange ink |
+| Gemini and Remote | A detailed illustration prompt for the four-ink palette, followed by the high-quality Trace pipeline |
+| Pixel | Higher grid defaults and a longer time target for retaining dense detail |
+
+In Trace, Gemini, and Remote, `--max-gray` limits each accent colour. `--quality standard` restores the black-and-green trace. VectorPD uses its own conversion settings.
 
 **Models.** Run `python -m portrait fetch-models` once (about 70 MB). It downloads two models into `portrait/models/` and checks their SHA-256: Informative Drawings line art (17 MB) and BiSeNet face parsing (53 MB). With them, sketch and pro draw the model's artist-style lines instead of traced photo edges, and cartoon uses the person's own hair, face, brows, eyes, glasses, nose and lips. Everything still works without them, using the older methods. The face-parsing weights come from the CelebAMask-HQ dataset, whose terms allow non-commercial research use only. `portrait/models/README.md` lists the sources and licences.
 
@@ -29,9 +48,9 @@ For a photo of a person, use the **cartoon** style (`convert --style cartoon`), 
 
 The **vectorpd** style (`convert --style vectorpd`) follows VectorPD (Liang et al., arXiv 2410.04182). It fits black cubic Bézier strokes to the photo in two rounds of optimization against the CLIP RN101 model. Round 1 starts face strokes at feature points from face parsing. Round 2 adds contour strokes and uses the paper's 16-block shadow loss. It needs torch and `open_clip_torch` in the converter's environment. The CLIP weights (about 290 MB) download on first use. On the laptop GPU it takes about 2 minutes per picture. A CPU takes much longer. The converter defaults to 160 strokes and uses a minimum of 150 with `--max-black`. Round 1 uses about 35% of the strokes. The implementation uses a PyTorch renderer and a small stroke-length penalty that keeps curves from looping.
 
-**gemini** and **trace.** The `gemini` style sends the photo to the Gemini image model (`portrait/gemini.py`, default model `gemini-nano-banana-2.1`, change it with `GEMINI_IMAGE_MODEL`). Gemini redraws the photo as a black-ink portrait with a green-hatched shape behind the head, and saves it as `<out>_gemini.png` next to the strokes. The style then traces that drawing. The key comes from `GEMINI_API_KEY` or `local/gemini_api_key` (git-ignored). Image generation needs a Google project with billing enabled, because the free tier allows 0 image requests. Each photo goes to Google, so ask the person first. The `trace` style does the second step alone, for any pen illustration you already have. It separates black and green ink by colour (HSV), draws the centre line of each pen line, turns solid ink areas into hatching at least 2.5 mm apart, and outputs `black` and `green` strokes. Draw black first, then change to the green pen, teach `--color green`, and draw the green strokes.
+**Gemini, Remote, and Trace.** Gemini and Remote send the source photo to their configured providers. They save the returned illustration next to the strokes as `<out>_gemini.png` or `<out>_remote.png`. The key for Gemini comes from `GEMINI_API_KEY` or `local/gemini_api_key`. Trace runs locally and can use an illustration you already have. Teach each colour shown in the conversion result before drawing its strokes.
 
-For other presentation drawings, use the **pro** style (`convert --style pro`). It draws smooth single-line contours with joined endpoints, no doubled edges, no strokes shorter than about 4 mm and hatching at least 2.5 mm apart, ordered to keep pen-up travel short. It also prints `estimated_minutes`, based on the measured 0.135 s per 2.5 mm planner sample. Convert with `--paper-size` set to the taught sheet so the detail matches the real drawing size.
+For other presentation drawings, use the **pro** style (`convert --style pro`). It draws smooth single-line contours with joined endpoints, keeps strokes at about 4 mm or longer, and orders them to keep pen-up travel short. High quality uses closer hatching in dark regions. Convert with `--paper-size` set to the taught sheet so the detail matches the real drawing size.
 
 **Size and position.** `--scale 0.1..1.0` sets the drawing's size as a fraction of the largest fit, and `--offset DX DY` shifts it in mm from the sheet centre (+x toward C3, +y toward R3). Both apply to `run` and `sim`, and the panel has **Size %**, **X** and **Y** controls with a live preview. A drawing that would leave the taught sheet is refused. Every batch logs its layout, and `--resume` refuses a different scale or offset, so a drawing cannot shift halfway through.
 

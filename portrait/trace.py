@@ -20,7 +20,7 @@ from .convert import (
     _trace_raw_skeleton_chains,
     _zhang_suen_thin,
 )
-from .path import resolve_size
+from .path import COLORS, resolve_size
 
 
 def _separate_ink_masks(bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -96,6 +96,25 @@ def _despeckle(mask: np.ndarray, min_area_px: int) -> np.ndarray:
     return np.where(keep[labels], np.uint8(255), np.uint8(0))
 
 
+def _trace_ink_dots(mask, mm_per_px):
+    """Preserve compact pupils and punctuation which thin to a point."""
+    cv2 = _cv2()
+    count, labels, stats, centroids = cv2.connectedComponentsWithStats(mask)
+    remaining = mask.copy()
+    dots = []
+    theta = np.linspace(0.0, 2.5 * np.pi, 24)
+    spiral = np.column_stack((np.cos(theta), np.sin(theta))) * np.minimum(theta[:, None] / (1.8 * np.pi), 1.0)
+    for index in range(1, count):
+        x, y, width, height, area = stats[index]
+        diameter = max(width, height) * mm_per_px
+        if not (1.2 <= diameter <= 3.6 and min(width, height) >= .67 * max(width, height) and area >= .56 * width * height):
+            continue
+        tile = remaining[y:y + height, x:x + width]
+        tile[labels[y:y + height, x:x + width] == index] = 0
+        dots.append(((centroids[index] + spiral * [width * .34, height * .34]) * mm_per_px, 2.8))
+    return remaining, dots
+
+
 def _vectorize_mask(
     mask: np.ndarray,
     val_u8: np.ndarray,
@@ -111,10 +130,8 @@ def _vectorize_mask(
 ) -> list[tuple[np.ndarray, float]]:
     """Convert an ink binary mask into cleaned, deduplicated (pts_mm, weight) polylines.
 
-    Thin/medium lines (including parallel hatching) are thinned via Zhang-Suen skeletonization
-    to single centrelines.  Large solid filled regions (half-width >= solid_radius_mm and
-    significant core area) are hatched at >= 2.5 mm spacing instead of emitting a giant blob
-    outline.
+    Thin lines are traced as single centrelines. Solid regions also receive hatching
+    at the requested physical spacing.
     """
     cv2 = _cv2()
     h, w = mask.shape[:2]
@@ -196,12 +213,12 @@ def _vectorize_mask(
         if len(simp) >= 2 and _poly_arc_mm(simp) >= min_len_mm:
             cleaned.append((simp, wt))
 
-    # 2. Fill large solid areas with parallel hatching at >= 2.5 mm spacing.
+    # 2. Fill large solid areas with parallel hatching.
     if np.any(solid_mask):
         hatch_inset = max(1, int(round(0.45 * px_per_mm)))
         inset_kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * hatch_inset + 1, 2 * hatch_inset + 1))
         hatch_zone = cv2.erode(solid_mask, inset_kern)
-        spacing_px = max(6, int(math.ceil(max(2.55, hatch_spacing_mm) * px_per_mm)))
+        spacing_px = max(6, int(math.ceil(hatch_spacing_mm * px_per_mm)))
         min_run_px = max(6.0, min_len_mm * px_per_mm)
         raw_hatch = _hatch_mask(hatch_zone, angle_deg=hatch_angle_deg, spacing=spacing_px, min_run_px=min_run_px)
         for seg in raw_hatch:
@@ -220,20 +237,44 @@ def trace_paths(
     size_mm=None,
 ) -> tuple[list[list[list[float]]], list[list[list[float]]]]:
     """Trace a pen/ink illustration into normalised (black_polys, green_polys) strokes."""
+    layers = trace_inks(bgr, max_black=max_black, max_accent=max_green, size_mm=size_mm)
+    return layers['black'], layers['green']
+
+
+def trace_inks(
+    bgr: np.ndarray,
+    *,
+    max_black: int,
+    max_accent: int,
+    size_mm=None,
+    detail: bool = False,
+) -> dict[str, list[list[list[float]]]]:
+    """Trace ink masks against one common page scale, including grey and orange in high quality."""
+    layers = {color: [] for color in COLORS}
     h, w = bgr.shape[:2]
     if h < 4 or w < 4:
-        return [], []
+        return layers
     norm = float(max(w, h))
 
     black_mask, green_mask, val_u8 = _separate_ink_masks(bgr)
+    masks = {'black': black_mask, 'green': green_mask}
+    if detail:
+        cv2 = _cv2()
+        hue, saturation, value = cv2.split(cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV))
+        orange = (hue >= 3) & (hue <= 28) & (saturation >= 78) & (value >= 78)
+        gray = (saturation <= 54) & (value >= 118) & (value <= 184) & (green_mask == 0)
+        # Antialiased outlines have gray border pixels. Keep gray shading outside that fringe.
+        solid_ink = (value < 115) | (green_mask != 0) | orange
+        gray &= cv2.dilate(solid_ink.astype(np.uint8), np.ones((5, 5), np.uint8)) == 0
+        masks['black'] = np.where(gray | orange, 0, black_mask).astype(np.uint8)
+        masks['gray'] = gray.astype(np.uint8) * 255
+        masks['orange'] = orange.astype(np.uint8) * 255
     min_speck = max(3, int(round((min(w, h) / 400.0) ** 2 * 3)))
-    black_mask = _despeckle(black_mask, min_speck)
-    green_mask = _despeckle(green_mask, min_speck)
-
-    union = np.bitwise_or(black_mask > 0, green_mask > 0)
+    masks = {color: _despeckle(mask, min_speck) for color, mask in masks.items()}
+    union = np.logical_or.reduce([mask > 0 for mask in masks.values()])
     ys, xs = np.where(union)
     if len(xs) == 0:
-        return [], []
+        return layers
 
     span_x = max(1, int(xs.max() - xs.min()))
     span_y = max(1, int(ys.max() - ys.min()))
@@ -243,31 +284,6 @@ def trace_paths(
     mm_per_px = float(min(drawable[0] / span_x, drawable[1] / span_y))
     px_per_mm = 1.0 / max(mm_per_px, 1e-6)
 
-    black_mm = _vectorize_mask(
-        black_mask,
-        val_u8,
-        mm_per_px=mm_per_px,
-        px_per_mm=px_per_mm,
-        min_len_mm=3.5,
-        dup_dist_mm=2.35,
-        outline_dup_dist_mm=0.95,
-        solid_radius_mm=1.9,
-        hatch_spacing_mm=2.7,
-        hatch_angle_deg=-35.0,
-    )
-    green_mm = _vectorize_mask(
-        green_mask,
-        val_u8,
-        mm_per_px=mm_per_px,
-        px_per_mm=px_per_mm,
-        min_len_mm=3.5,
-        dup_dist_mm=2.35,
-        outline_dup_dist_mm=None,
-        solid_radius_mm=1.9,
-        hatch_spacing_mm=2.7,
-        hatch_angle_deg=42.0,
-    )
-
     def mm_to_norm(pts: np.ndarray) -> list[list[float]]:
         arr = pts / (norm * mm_per_px)
         return [[round(float(np.clip(x, 0.0, 1.0)), 5), round(float(np.clip(y, 0.0, 1.0)), 5)] for x, y in arr]
@@ -275,10 +291,19 @@ def trace_paths(
     def rank_key(pw: tuple[np.ndarray, float]) -> float:
         return pw[1] * math.sqrt(max(_poly_arc_mm(pw[0]), 0.1))
 
-    black_mm.sort(key=rank_key, reverse=True)
-    green_mm.sort(key=rank_key, reverse=True)
-
-    kept_black = [mm_to_norm(pts) for pts, _ in black_mm[: max(0, int(max_black))]]
-    kept_green = [mm_to_norm(pts) for pts, _ in green_mm[: max(0, int(max_green))]]
-
-    return _order_strokes_tsp(kept_black), _order_strokes_tsp(kept_green)
+    hatch_angles = {'black': -35.0, 'green': 42.0, 'gray': -26.0, 'orange': 48.0}
+    for color, mask in masks.items():
+        mask, dots = _trace_ink_dots(mask, mm_per_px) if detail else (mask, [])
+        lines = _vectorize_mask(
+            mask, val_u8, mm_per_px=mm_per_px, px_per_mm=px_per_mm,
+            min_len_mm=2.6 if detail else 3.5,
+            dup_dist_mm=1.35 if detail else 2.35,
+            outline_dup_dist_mm=(0.65 if detail else 0.95) if color == 'black' else None,
+            solid_radius_mm=1.9, hatch_spacing_mm=1.95 if detail else 2.7,
+            hatch_angle_deg=hatch_angles[color],
+        )
+        lines.extend(dots)
+        cap = max_black if color == 'black' else max_accent
+        lines.sort(key=rank_key, reverse=True)
+        layers[color] = _order_strokes_tsp([mm_to_norm(pts) for pts, _ in lines[:max(0, int(cap))]])
+    return layers

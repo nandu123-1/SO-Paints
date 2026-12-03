@@ -75,3 +75,28 @@ class Regressions(unittest.TestCase):
         self.assertTrue(np.all(pts[:, 1] >= -1.0) and np.all(pts[:, 1] <= 61.0))  # not in the margins
         gray = vectorpd_strokes(img[..., 0], None, n_strokes=3, iters=(1, 1), log=lambda _m: None)
         self.assertEqual(len(gray), 3)
+
+
+class QualityCompatibility(unittest.TestCase):
+    def test_quality_preset_leaves_vectorpd_output_unchanged(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from PIL import Image
+
+        from portrait.convert import convert_portrait
+
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / 'face.png'
+            high = Path(folder) / 'high.json'
+            standard = Path(folder) / 'standard.json'
+            Image.new('RGB', (120, 90), 'white').save(src)
+            curve = np.array([[3.0, 2.0], [8.0, 10.0], [55.0, 35.0]])
+            with patch('portrait.vectorpd.vectorpd_strokes', return_value=[curve]) as generate:
+                for quality, path in (('high', high), ('standard', standard)):
+                    convert_portrait(src, path, style='vectorpd', quality=quality)
+            self.assertEqual(generate.call_count, 2)
+            for call in generate.call_args_list:
+                self.assertEqual(call.kwargs, {'n_strokes': 160})
+            self.assertEqual(high.read_bytes(), standard.read_bytes())

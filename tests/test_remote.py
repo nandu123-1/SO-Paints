@@ -113,6 +113,7 @@ class RemoteConfigAndClientTests(unittest.TestCase):
         from portrait.path import strokes
 
         def fake_stylize(image_path, out_path, **_kw):
+            self.assertIn('neighboring lines', _kw['prompt'])
             img = Image.new('RGB', (400, 320), (246, 240, 226))
             d = ImageDraw.Draw(img)
             d.ellipse((120, 60, 280, 240), outline=(15, 15, 15), width=5)

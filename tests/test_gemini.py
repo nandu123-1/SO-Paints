@@ -96,6 +96,7 @@ class GeminiStyle(unittest.TestCase):
         from portrait.path import strokes
 
         def fake_stylize(image_path, out_path, **_kw):
+            self.assertIn('neutral mid-grey ink', _kw['prompt'])
             # Stand-in for the Gemini reply: an ink drawing with black lines and green hatching.
             img = Image.new('RGB', (600, 500), (246, 240, 226))
             from PIL import ImageDraw
@@ -121,5 +122,6 @@ class GeminiStyle(unittest.TestCase):
         from portrait import gui
 
         self.assertEqual(gui.gemini_web_prompt(), gemini.PROMPT)
+        self.assertEqual(gui.gemini_web_prompt('high'), gemini.DETAIL_PROMPT)
         self.assertIn('black ink', gui.gemini_web_prompt())
         self.assertIn('trace', gui.STYLES)

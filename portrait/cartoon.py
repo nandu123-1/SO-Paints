@@ -736,7 +736,8 @@ class Cartoon:
     green_strokes: list[np.ndarray] = field(default_factory=list)
 
 
-def _heart_halo(face: Face, fg: np.ndarray, u0: float, w: int, h: int, mm_per_px: float) -> list[np.ndarray]:
+def _heart_halo(face: Face, fg: np.ndarray, u0: float, w: int, h: int, mm_per_px: float,
+                *, detail: bool = False) -> list[np.ndarray]:
     """Green hatched heart behind the head (clipped cleanly outside foreground subject)."""
     cv2 = _cv2()
     from .convert import _hatch_mask
@@ -773,7 +774,7 @@ def _heart_halo(face: Face, fg: np.ndarray, u0: float, w: int, h: int, mm_per_px
             if len(seg) >= 8:
                 out.append(_smooth_open(seg, 0.03 * face.d))
 
-    spacing_px = max(5, int(math.ceil(2.9 / mm_per_px)))
+    spacing_px = max(5, int(math.ceil((2.15 if detail else 2.9) / mm_per_px)))
     eroded = cv2.erode(visible, np.ones((3, 3), np.uint8))
     for seg in _hatch_mask(eroded, angle_deg=55.0, spacing=spacing_px, min_run_px=max(10.0, 4.5 / mm_per_px)):
         out.append(np.array(seg) * [w, h])
@@ -781,7 +782,7 @@ def _heart_halo(face: Face, fg: np.ndarray, u0: float, w: int, h: int, mm_per_px
 
 
 def build(bgr: np.ndarray, fg: np.ndarray, face: Face | None = None, *,
-          mm_per_px: float = 0.25, jensen_style: bool = False) -> Cartoon:
+          mm_per_px: float = 0.25, jensen_style: bool = False, detail: bool = False) -> Cartoon:
     """Cartoon strokes (image pixels) for a resized portrait and its subject mask."""
     cv2 = _cv2()
     from .convert import _hatch_mask
@@ -853,7 +854,7 @@ def build(bgr: np.ndarray, fg: np.ndarray, face: Face | None = None, *,
         if jensen_style:
             # Diagonal gray hair shading across the hair silhouette, matching the bundled Jensen cartoon.
             if np.count_nonzero(hair) > 0.2 * d * d:
-                spacing_px = max(4, int(math.ceil(2.8 / mm_per_px)))
+                spacing_px = max(4, int(math.ceil((2.05 if detail else 2.8) / mm_per_px)))
                 for seg in _hatch_mask(cv2.erode(hair, np.ones((5, 5), np.uint8)), angle_deg=-32.0,
                                        spacing=spacing_px, min_run_px=max(8.0, 4.0 / mm_per_px)):
                     gray_fills.append(np.array(seg) * [w, h])
@@ -862,7 +863,7 @@ def build(bgr: np.ndarray, fg: np.ndarray, face: Face | None = None, *,
             hair_v = gray[hair > 0]
             shade = ((gray < np.percentile(hair_v, 45)) & (hair > 0)).astype(np.uint8) * 255
             shade = cv2.morphologyEx(shade, cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
-            spacing_px = max(4, int(math.ceil(2.6 / mm_per_px)))
+            spacing_px = max(4, int(math.ceil((2.05 if detail else 2.6) / mm_per_px)))
             for seg in _hatch_mask(cv2.erode(shade, np.ones((3, 3), np.uint8)), angle_deg=-32.0, spacing=spacing_px,
                                    min_run_px=max(8.0, 3.5 / mm_per_px)):
                 fills.append(np.array(seg) * [w, h])
@@ -1057,7 +1058,7 @@ def build(bgr: np.ndarray, fg: np.ndarray, face: Face | None = None, *,
         if jensen_style:
             dark = ((lab[..., 0] < max(125.0, min(145.0, body_l + 25.0))) & (body > 0)).astype(np.uint8) * 255
             dark = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
-            step_px = max(5, int(round(2.0 / mm_per_px)) | 1)
+            step_px = max(5, int(round((1.7 if detail else 2.0) / mm_per_px)) | 1)
             ring = dark.copy()
             for _ in range(3):
                 if not np.any(ring):
@@ -1076,13 +1077,13 @@ def build(bgr: np.ndarray, fg: np.ndarray, face: Face | None = None, *,
         elif body_l < 95:
             dark = ((lab[..., 0] < body_l + 25) & (body > 0)).astype(np.uint8) * 255
             dark = cv2.erode(dark, np.ones((5, 5), np.uint8))
-            spacing_px = max(4, int(math.ceil(2.6 / mm_per_px)))
+            spacing_px = max(4, int(math.ceil((2.15 if detail else 2.6) / mm_per_px)))
             for seg in _hatch_mask(dark, angle_deg=40.0, spacing=spacing_px, min_run_px=max(8.0, 4.0 / mm_per_px)):
                 fills.append(np.array(seg) * [w, h])
             if body_l < 70:  # a black jacket reads solid in the original: cross-hatch it
                 for seg in _hatch_mask(dark, angle_deg=-40.0, spacing=spacing_px, min_run_px=max(8.0, 4.0 / mm_per_px)):
                     fills.append(np.array(seg) * [w, h])
-    green_strokes = _heart_halo(face, fg, u0, w, h, mm_per_px) if jensen_style else []
+    green_strokes = _heart_halo(face, fg, u0, w, h, mm_per_px, detail=detail) if jensen_style else []
     return Cartoon(face, lines, fills, notes, gray_fills=gray_fills, green_strokes=green_strokes)
 
 
@@ -1172,6 +1173,7 @@ def _cartoon_paths_impl(
     notes: dict | None = None,
     crop: bool = True,
     jensen_style: bool = False,
+    detail: bool = False,
 ) -> tuple[list, list, list]:
     from .convert import _order_strokes_tsp, _pro_foreground_and_regions
     from .path import resolve_size
@@ -1193,7 +1195,7 @@ def _cartoon_paths_impl(
     box = resolve_size(size_mm)
     span = np.array([max(1, np.ptp(xs)), max(1, np.ptp(ys))], dtype=float) if len(xs) else np.array([w, h], float)
     mm_per_px = float(np.min((box - np.minimum(10.0, box * 0.10)) / span))
-    art = build(bgr, fg, face, mm_per_px=mm_per_px, jensen_style=jensen_style)
+    art = build(bgr, fg, face, mm_per_px=mm_per_px, jensen_style=jensen_style, detail=detail)
     if notes is not None:
         notes.update(art.notes)
 
@@ -1208,17 +1210,19 @@ def _cartoon_paths_impl(
 
 
 def cartoon_portrait_paths(bgr: np.ndarray, *, max_black: int, size_mm=None, face: Face | None = None,
-                           notes: dict | None = None, crop: bool = True) -> tuple[list, list]:
+                           notes: dict | None = None, crop: bool = True, detail: bool = False) -> tuple[list, list]:
     """Black stroke polylines for the cartoon style, normalised by the larger image side."""
     black, _, _ = _cartoon_paths_impl(
-        bgr, max_black=max_black, max_gray=0, size_mm=size_mm, face=face, notes=notes, crop=crop, jensen_style=False
+        bgr, max_black=max_black, max_gray=0, size_mm=size_mm, face=face, notes=notes, crop=crop, detail=detail
     )
     return black, []
 
 
 def jensen_portrait_paths(bgr: np.ndarray, *, max_black: int, max_gray: int = 80, size_mm=None,
-                          face: Face | None = None, notes: dict | None = None, crop: bool = True) -> tuple[list, list, list]:
+                          face: Face | None = None, notes: dict | None = None, crop: bool = True,
+                          detail: bool = False) -> tuple[list, list, list]:
     """Jensen-style cartoon polylines (black outlines, gray hair hatch, green heart halo)."""
     return _cartoon_paths_impl(
-        bgr, max_black=max_black, max_gray=max_gray, size_mm=size_mm, face=face, notes=notes, crop=crop, jensen_style=True
+        bgr, max_black=max_black, max_gray=max_gray, size_mm=size_mm, face=face, notes=notes, crop=crop,
+        jensen_style=True, detail=detail,
     )

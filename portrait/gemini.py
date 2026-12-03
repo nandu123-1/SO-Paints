@@ -32,6 +32,18 @@ PROMPT = (
 )
 
 
+DETAIL_PROMPT = (
+    'Create a carefully composed, recognisable head-and-shoulders portrait from this source photo, '
+    'using only black ink, neutral mid-grey ink, leaf-green ink and warm orange ink on an untextured white sheet. '
+    'Keep the same expression and preserve the individual eye, brow, nose, mouth, hair and glasses shapes. '
+    'Use crisp, continuous black outlines with open white highlights. Build volume with separate curving hair strokes '
+    'and parallel grey hatching in the neck, hair and clothing. Keep a little white space between neighboring lines, '
+    'especially around the eyes. Add a restrained green accent and a small orange accent outside the face. '
+    'Frame the full bust with modest white margins. Use simple stroke widths a drawing robot can reproduce. '
+    'Avoid gradients, paper texture, seams of tiny dots, solid masses of ink, text and watermarks.'
+)
+
+
 def api_key(explicit: str | None = None) -> str:
     key = explicit or os.environ.get('GEMINI_API_KEY') or os.environ.get('GOOGLE_API_KEY')
     if not key and KEY_FILE.is_file():

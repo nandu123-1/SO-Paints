@@ -83,9 +83,11 @@ def main():
     conv.add_argument('--preview', type=Path, default=None, help='optional 2D stroke preview PNG path')
     conv.add_argument('--max-black', type=int, default=None)
     conv.add_argument('--max-gray', type=int, default=None)
-    conv.add_argument('--pixel-grid', type=int, help='cells along the longer side (8..72, portrait default 28, whole default 48)')
+    conv.add_argument('--pixel-grid', type=int, help='cells along the longer side (8..72, high defaults 40 portrait / 64 whole)')
     conv.add_argument('--pixel-mode', choices=('portrait', 'whole'), help='focus on a face or keep the entire source image')
-    conv.add_argument('--pixel-minutes', type=float, help='target drawing time in minutes (default 35)')
+    conv.add_argument('--pixel-minutes', type=float, help='target drawing time in minutes (high 45, standard 35)')
+    conv.add_argument('--quality', choices=('high', 'standard'), default='high',
+                      help='high-detail or classic conversion for all styles except VectorPD')
     conv.add_argument('--no-top-title', action='store_true', help='drop top header/text above subject')
     _add_paper_arg(conv)
 
@@ -222,6 +224,7 @@ def main():
                 pixel_grid=args.pixel_grid,
                 pixel_mode=args.pixel_mode,
                 pixel_minutes=args.pixel_minutes,
+                quality=args.quality,
             )
             print(json.dumps({'out': str(args.out), **counts}))
         elif args.command == 'fetch-models':

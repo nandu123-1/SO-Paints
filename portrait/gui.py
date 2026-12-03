@@ -99,11 +99,11 @@ STYLES = ('jensen', 'cartoon', 'pro', 'ehsv', 'trace', 'remote', 'gemini', 'pixe
 IMAGES = ('*.png', '*.jpg', '*.jpeg', '*.webp', '*.bmp', '*.tif', '*.tiff')
 
 
-def gemini_web_prompt() -> str:
+def gemini_web_prompt(quality='standard') -> str:
     """Ink-illustration prompt for Gemini/ChatGPT web before running style='trace'."""
-    from .gemini import PROMPT
+    from .gemini import DETAIL_PROMPT, PROMPT
 
-    return PROMPT
+    return DETAIL_PROMPT if quality == 'high' else PROMPT
 
 
 def picture_out(image, root='out'):
@@ -116,9 +116,11 @@ def picture_out(image, root='out'):
 
 
 def convert_command(image, out, style='sketch', max_black=None, paper_mm=None, *,
-                    pixel_grid=None, pixel_mode=None, pixel_minutes=None):
+                    pixel_grid=None, pixel_mode=None, pixel_minutes=None, quality='high'):
     cmd = base_command() + ['convert', str(image), '--out', str(out), '--style', style,
                             '--preview', str(Path(out).with_name('preview.png'))]
+    if quality != 'high' and style != 'vectorpd':
+        cmd += ['--quality', quality]
     if max_black:
         cmd += ['--max-black', str(int(max_black))]
     if paper_mm:
@@ -158,7 +160,8 @@ class App:
     def __init__(self, root):
         import tkinter as tk
         from tkinter import ttk
-        from .pixel import DEFAULT_MINUTES, MAX_GRID, MIN_GRID, MODES as PIXEL_MODES
+        from .convert import QUALITIES
+        from .pixel import MAX_GRID, MIN_GRID, MODES as PIXEL_MODES
 
         self.tk, self.ttk, self.root = tk, ttk, root
         self.proc = None
@@ -175,7 +178,7 @@ class App:
             ('id', (robot_ids() or [''])[0]), ('port', (serial_ports() or [''])[0]), ('color', 'black'),
             ('strokes', ''), ('mode', 'air'), ('start', '0'), ('count', '1'), ('z_offset', '0'),
             ('mount', 'gripper'), ('pen_extension', ''), ('style', 'cartoon'), ('max_black', ''),
-            ('pixel_grid', ''), ('pixel_mode', 'whole'), ('pixel_minutes', f'{DEFAULT_MINUTES:g}'),
+            ('pixel_grid', ''), ('pixel_mode', 'whole'), ('pixel_minutes', ''), ('quality', 'high'),
             ('size_pct', '100'), ('dx', '0'), ('dy', '0'))}
         self.b = {name: tk.BooleanVar(value=False) for name in ('resume', 'go_start', 'execute', 'quick', 'sim_after')}
 
@@ -229,6 +232,7 @@ class App:
         ttk.Label(side, textvariable=self.job_caption, wraplength=240).pack(anchor='w')
         ttk.Separator(side).pack(fill='x', pady=4)
         row('Pic style', lambda f: ttk.Combobox(f, textvariable=self.v['style'], values=STYLES, state='readonly', width=18))
+        row('Quality', lambda f: ttk.Combobox(f, textvariable=self.v['quality'], values=QUALITIES, state='readonly', width=18))
         row('Pixel mode', pixel_field(lambda f: ttk.Combobox(f, textvariable=self.v['pixel_mode'],
                                                             values=PIXEL_MODES, state='readonly', width=18)))
         row('Pixel grid', pixel_field(lambda f: ttk.Spinbox(f, textvariable=self.v['pixel_grid'],
@@ -414,7 +418,7 @@ class App:
             return None
 
     def copy_gemini_prompt(self):
-        prompt = gemini_web_prompt()
+        prompt = gemini_web_prompt(self.v['quality'].get())
         self.root.clipboard_clear()
         self.root.clipboard_append(prompt)
         self.root.update()
@@ -498,7 +502,7 @@ class App:
                 self.root.after(200, self.simulate)
 
         cmd = convert_command(image, out, s['style'], max_black, self.paper_mm(), pixel_grid=s['pixel_grid'],
-                              pixel_mode=s['pixel_mode'], pixel_minutes=s['pixel_minutes'])
+                              pixel_mode=s['pixel_mode'], pixel_minutes=s['pixel_minutes'], quality=s['quality'])
         self.launch(cmd, done=converted)
 
     def pick_strokes(self):

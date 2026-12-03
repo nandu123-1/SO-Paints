@@ -164,7 +164,7 @@ class PixelStyleTests(unittest.TestCase):
 
             res = convert_portrait(src, out, style='pixel')
             items = json.loads(out.read_text())
-            self.assertLessEqual(res['estimated_minutes'], 35.0)
+            self.assertLessEqual(res['estimated_minutes'], 45.0)
             self.assertAlmostEqual(res['estimated_minutes'], estimate_minutes(items), places=2)
             faster = convert_portrait(src, out, style='pixel', pixel_minutes=19.5)
             self.assertLessEqual(faster['estimated_minutes'], 19.5)

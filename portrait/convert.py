@@ -13,6 +13,12 @@ from .path import resolve_size, strokes
 
 INK = {'black': '#242423', 'green': '#45a35a', 'gray': '#888885', 'orange': '#de752a'}
 STYLES = ('sketch', 'fine', 'marker', 'pro', 'cartoon', 'jensen', 'vectorpd', 'ehsv', 'trace', 'gemini', 'remote', 'pixel')
+QUALITIES = ('high', 'standard')
+_HIGH_CAPS = {
+    'sketch': (650, 440), 'fine': (650, 230), 'marker': (350, 150),
+    'pro': (480, 200), 'cartoon': (360, 0), 'jensen': (420, 150),
+    'ehsv': (420, 0), 'trace': (640, 260),
+}
 
 
 def _cv2():
@@ -468,6 +474,7 @@ def _sketch_portrait_paths(
     *,
     max_black: int,
     max_gray: int,
+    detail: bool = False,
 ) -> tuple[list[list[list[float]]], list[list[list[float]]]]:
     cv2 = _cv2()
     h, w = bgr.shape[:2]
@@ -553,7 +560,8 @@ def _sketch_portrait_paths(
     g_hair = _trace_residual_flow_strokes(
         np.clip((hair_dark - (0.06 if is_light_hair else 0.18)) / 0.90, 0.0, 1.0), tx, ty, hair_zone,
         max_strokes=n_g_hair, min_peak=(0.10 if is_light_hair else 0.18), min_walk=(0.04 if is_light_hair else 0.08),
-        step_px=2.8, max_steps=16, ink_drop=0.42, ink_radius=4, angle_bias_deg=(0.0 if is_light_hair else 25.0),
+        step_px=2.8, max_steps=16, ink_drop=0.42, ink_radius=3 if detail else 4,
+        angle_bias_deg=(0.0 if is_light_hair else 25.0),
     )
     g_body1 = _trace_residual_flow_strokes(
         np.clip((body_dark - 0.18) / 0.82, 0.0, 1.0), tx, ty, body_zone,
@@ -578,10 +586,11 @@ def _sketch_portrait_paths(
     fg_outline[:, -4:] = 0
 
     anchor_edges = cv2.bitwise_or(cv2.bitwise_or(edges_body, edges_face_clean), fg_outline)
-    anchor_polys = _trace_skeleton_paths(anchor_edges, int(norm), int(norm), eps=0.90, min_arc=8.0)
+    anchor_polys = _trace_skeleton_paths(anchor_edges, int(norm), int(norm),
+                                         eps=0.7 if detail else 0.9, min_arc=6.5 if detail else 8.0)
     face_anch = [p for p in anchor_polys if any(pt[1] * norm < chin_y + 18 for pt in p)]
     body_anch = sorted([p for p in anchor_polys if all(pt[1] * norm >= chin_y + 18 for pt in p) and _poly_len(p) >= 0.015], key=_poly_len, reverse=True)
-    anchor_keep = sorted(face_anch, key=_poly_len, reverse=True)[:115] + body_anch[:45]
+    anchor_keep = sorted(face_anch, key=_poly_len, reverse=True)[:160 if detail else 115] + body_anch[:70 if detail else 45]
 
     rem_b = max(60, max_black - len(anchor_keep))
     n_b_face = max(55, int(rem_b * (0.34 if is_light_hair else 0.28)))
@@ -632,6 +641,7 @@ def _fine_pen_paths(
     *,
     max_black: int,
     max_gray: int,
+    detail: bool = False,
 ) -> tuple[list[list[list[float]]], list[list[list[float]]]]:
     cv2 = _cv2()
     h, w = bgr.shape[:2]
@@ -654,7 +664,8 @@ def _fine_pen_paths(
 
     gray_soft = brightness(cv2.bilateralFilter(bgr, d=5, sigmaColor=16, sigmaSpace=16))
     gray_soft_clahe = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(8, 8)).apply(gray_soft)
-    edges_face = cv2.bitwise_and(cv2.Canny(gray, 48, 125), face_mask)
+    face_luma = cv2.addWeighted(gray_soft, .65, gray_soft_clahe, .35, 0) if detail else gray
+    edges_face = cv2.bitwise_and(cv2.Canny(face_luma, 42 if detail else 48, 110 if detail else 125), face_mask)
 
     collar_zone = np.zeros_like(fg)
     collar_zone[max(0, int(chin_px * 0.82)) : min(h, int(h * 0.92)), int(w * 0.30) : int(w * 0.70)] = fg[
@@ -669,7 +680,7 @@ def _fine_pen_paths(
 
     skeleton_polys = _trace_skeleton_paths(
         cv2.bitwise_or(edges_face, cv2.bitwise_or(edges_collar, cv2.bitwise_or(edges_body, fg_outline))),
-        w, h, eps=1.0, min_arc=11.0,
+        w, h, eps=0.75 if detail else 1.0, min_arc=8.5 if detail else 11.0,
     )
 
     def in_mask(poly, mask):
@@ -701,7 +712,7 @@ def _fine_pen_paths(
 
     primary_face = (feature_hatch + sorted(face_polys, key=_poly_len, reverse=True))[: max(180, int(max_black * 0.56))]
     rem = max(0, max_black - len(primary_face))
-    hair_out = sorted(hair_polys, key=_poly_len, reverse=True)[: min(len(hair_polys), 36)]
+    hair_out = sorted(hair_polys, key=_poly_len, reverse=True)[:68 if detail else 36]
     body_keep = sorted(body_polys, key=_poly_len, reverse=True)[: max(70, rem - len(hair_out) - 65)]
     rem2 = max(0, rem - len(hair_out) - len(body_keep))
     black_polys = _order_nearest_neighbor(primary_face + hair_out + body_keep + hair_hatch[:rem2])
@@ -711,7 +722,7 @@ def _fine_pen_paths(
     blazer_mid[: int(h * min(0.95, chin_v + 0.05)), :] = 0
     blazer_mid = cv2.morphologyEx(blazer_mid, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
     gray_polys = _hatch_mask(hair_mid, angle_deg=32.0, spacing=8, min_run_px=8.0)
-    gray_polys.extend(_hatch_mask(blazer_mid, angle_deg=42.0, spacing=13, min_run_px=15.0))
+    gray_polys.extend(_hatch_mask(blazer_mid, angle_deg=42.0, spacing=11 if detail else 13, min_run_px=15.0))
     gray_polys = _order_nearest_neighbor(sorted(gray_polys, key=_poly_len, reverse=True)[:max_gray])
     return black_polys, gray_polys
 
@@ -726,6 +737,7 @@ def _marker_paths(
     *,
     max_black: int,
     max_gray: int,
+    detail: bool = False,
 ) -> tuple[list[list[list[float]]], list[list[list[float]]]]:
     cv2 = _cv2()
     h, w = gray.shape[:2]
@@ -736,8 +748,12 @@ def _marker_paths(
     )
     deep_shadow = ((gray < 34) & (fg > 0)).astype(np.uint8) * 255
     line_mask = cv2.bitwise_or(edges, cv2.subtract(adaptive, cv2.erode(deep_shadow, np.ones((7, 7), np.uint8))))
-    contours, _ = cv2.findContours(line_mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
-    black_contours = _contours_to_polys(contours, w, h, eps=1.35, min_arc=13.0)
+    if detail:
+        # A broad marker covers each ridge in one pass along its centreline.
+        black_contours = _trace_skeleton_paths(_zhang_suen_thin(line_mask), w, h, eps=1.15, min_arc=14.0)
+    else:
+        contours, _ = cv2.findContours(line_mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+        black_contours = _contours_to_polys(contours, w, h, eps=1.35, min_arc=13.0)
     face_contours = [p for p in black_contours if min(pt[1] for pt in p) < chin_v]
     body_contours = sorted([p for p in black_contours if min(pt[1] for pt in p) >= chin_v], key=_poly_len, reverse=True)
 
@@ -755,7 +771,7 @@ def _marker_paths(
     jacket_mid = ((gray >= 45) & (gray < 95) & (fg > 0)).astype(np.uint8) * 255
     jacket_mid[: int(h * min(0.95, chin_v + 0.08)), :] = 0
     gray_polys = _hatch_mask(silver_hair, angle_deg=30.0, spacing=9, min_run_px=10.0)
-    gray_polys.extend(_hatch_mask(jacket_mid, angle_deg=45.0, spacing=15, min_run_px=16.0))
+    gray_polys.extend(_hatch_mask(jacket_mid, angle_deg=45.0, spacing=13 if detail else 15, min_run_px=16.0))
     gray_polys = _order_nearest_neighbor(sorted(gray_polys, key=_poly_len, reverse=True)[:max_gray])
     return black_polys, gray_polys
 
@@ -871,6 +887,19 @@ def estimate_minutes(items: list[dict], size_mm=(136, 108)) -> float:
         cur = xy_mm[-1]
     samples += max(1, int(math.ceil(float(math.hypot(cur[0], cur[1])) / 2.5)))
     return float(samples * 0.135 / 60.0)
+
+
+def _join_detail_lines(black_polys, gray_polys, size_mm):
+    """Bridge submillimetre gaps between adjacent, aligned contour fragments."""
+    if len(black_polys) < 2:
+        return black_polys
+    box = resolve_size(size_mm)
+    xy = np.concatenate([*black_polys, *gray_polys])
+    span = np.maximum(np.ptp(xy, axis=0), 1e-6)
+    mm_per_unit = float(np.min((box - np.minimum(10.0, box * .10)) / span))
+    weighted = [(np.asarray(points) * mm_per_unit, 1.0) for points in black_polys]
+    joined = _join_nearby_endpoints(weighted, max_gap=0.65, min_cos=0.80, collinear_gap=1.0)
+    return [(points / mm_per_unit).round(5).tolist() for points, _ in joined]
 
 
 def _zhang_suen_thin(binary: np.ndarray) -> np.ndarray:
@@ -1652,6 +1681,7 @@ def _pro_portrait_paths(
     max_gray: int,
     size_mm=None,
     line_threshold: float = 0.22,
+    detail: bool = False,
 ) -> tuple[list[list[list[float]]], list[list[list[float]]]]:
     """Generate clean, arm-ready black contour strokes and sparse gray tonal hatching.
 
@@ -1743,7 +1773,7 @@ def _pro_portrait_paths(
         model_lines = (dark > line_threshold).astype(np.uint8) * 255
         # Specks smaller than ~1.5 mm^2 are paper texture or noise, not lines.
         n_cc, lbl, st, _ = cv2.connectedComponentsWithStats(model_lines)
-        small = np.flatnonzero(st[:, cv2.CC_STAT_AREA] < max(6.0, 1.5 * px_per_mm ** 2))
+        small = np.flatnonzero(st[:, cv2.CC_STAT_AREA] < max(6.0, (1.0 if detail else 1.5) * px_per_mm ** 2))
         model_lines[np.isin(lbl, small[small > 0])] = 0
         combined = cv2.bitwise_and(model_lines, cv2.dilate(fg, np.ones((5, 5), np.uint8)))
 
@@ -1792,7 +1822,7 @@ def _pro_portrait_paths(
     cleaned_black: list[tuple[np.ndarray, float]] = []
     for pts_mm, wt in deduped:
         sm = _resample_smooth(pts_mm, step=0.5, sigma=1.2)
-        simp = _rdp_simplify(sm, epsilon=0.12)
+        simp = _rdp_simplify(sm, epsilon=0.09 if detail else 0.12)
         if len(simp) >= 2 and _poly_arc_mm(simp) >= 4.03:
             cleaned_black.append((simp, wt))
 
@@ -1858,7 +1888,7 @@ def _pro_portrait_paths(
     body_shadow = cv2.morphologyEx(body_shadow, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
     body_shadow = keep_broad_regions(cv2.erode(body_shadow, erode_kern), min_area_mm2=16.0)
 
-    hatch_spacing_px = max(8, int(math.ceil(2.55 * px_per_mm)))
+    hatch_spacing_px = max(8, int(math.ceil((2.10 if detail else 2.55) * px_per_mm)))
     sparse_spacing_px = max(9, int(math.ceil(2.60 * px_per_mm)))
     cross_spacing_px = max(9, int(math.ceil(2.70 * px_per_mm)))
     min_hatch_px = max(12.0, 4.10 * px_per_mm)
@@ -1918,28 +1948,37 @@ def convert_portrait(
     pixel_grid: int | None = None,
     pixel_mode: str | None = None,
     pixel_minutes: float | None = None,
+    quality: str = 'high',
 ) -> dict[str, int | float]:
     """Convert an input photo into claude-paints-jensen compatible strokes JSON."""
     if style not in STYLES:
         raise ValueError(f'unknown style {style!r}; expected one of {STYLES}')
+    if quality not in QUALITIES:
+        raise ValueError(f'unknown quality {quality!r}; expected one of {QUALITIES}')
+    detail = quality == 'high' and style != 'vectorpd'
     if style == 'pixel':
         from .pixel import DEFAULT_MINUTES, WHOLE_GRID, validate_pixel_grid
-        pixel_grid = validate_pixel_grid(WHOLE_GRID if pixel_mode == 'whole' and pixel_grid is None else pixel_grid)
-        pixel_minutes = DEFAULT_MINUTES if pixel_minutes is None else pixel_minutes
+        if pixel_grid is None:
+            pixel_grid = (64 if detail else WHOLE_GRID) if pixel_mode == 'whole' else (40 if detail else None)
+        pixel_grid = validate_pixel_grid(pixel_grid)
+        if pixel_minutes is None:
+            pixel_minutes = 45.0 if detail else DEFAULT_MINUTES
     elif any(value is not None for value in (pixel_grid, pixel_mode, pixel_minutes)):
         raise ValueError('--pixel-grid requires --style pixel; --pixel-mode and --pixel-minutes also apply only to pixel')
     if style in ('gemini', 'remote'):
         # Cloud or remote-GPU ink server redraws the photo as an ink illustration (saved next to the
         # strokes so it can be checked), then the illustration is traced like any pen drawing.
+        from .gemini import DETAIL_PROMPT
         if style == 'gemini':
             from .gemini import stylize
         else:
             from .remote import stylize
         out_file = Path(out_path)
-        image_path = stylize(image_path, out_file.with_name(f'{out_file.stem}_{style}.png'))
+        out_ink = out_file.with_name(f'{out_file.stem}_{style}.png')
+        image_path = stylize(image_path, out_ink, prompt=DETAIL_PROMPT) if detail else stylize(image_path, out_ink)
         style = 'trace'
     cv2 = _cv2()
-    if style == 'pixel':
+    if style == 'pixel' or detail:
         with Image.open(image_path) as source:
             rgba = ImageOps.exif_transpose(source).convert('RGBA')
         paper = Image.new('RGBA', rgba.size, 'white')
@@ -1954,6 +1993,8 @@ def convert_portrait(
     if lineart_available():
         # Model lines carry the drawing; heavy hatching would bury them.
         defaults.update(pro=(300, 60), sketch=(420, 0))
+    if detail:
+        defaults.update(_HIGH_CAPS)
     def_b, def_g = defaults[style]
     n_black = max_black if max_black is not None else def_b
     n_gray = max_gray if max_gray is not None else def_g
@@ -1978,8 +2019,10 @@ def convert_portrait(
         # with the exact aspect ratio (the old 64 px floor squashed very wide pictures).
         # Trace style keeps up to 1200 px wide so tightly spaced pen hatching stays separated.
         h0, w0 = bgr.shape[:2]
-        max_w = 1200.0 if style == 'trace' else 760.0
+        max_w = (1600.0 if detail else 1200.0) if style == 'trace' else 760.0
         k = min(max_w / w0, 1600.0 / h0)
+        if detail and style == 'trace':
+            k = min(k, 1.0)
         bgr = cv2.resize(bgr, (max(16, int(round(w0 * k))), max(16, int(round(h0 * k)))),
                          interpolation=cv2.INTER_AREA if k < 1 else cv2.INTER_CUBIC)
 
@@ -1996,21 +2039,24 @@ def convert_portrait(
     elif style == 'cartoon':
         from .cartoon import cartoon_portrait_paths
         black_polys, gray_polys = cartoon_portrait_paths(bgr, max_black=n_black, size_mm=size_mm, notes=notes,
-                                                         face=face, crop=not cropped)
+                                                         face=face, crop=not cropped, detail=detail)
     elif style == 'jensen':
         from .cartoon import jensen_portrait_paths
         black_polys, gray_polys, green_polys = jensen_portrait_paths(
-            bgr, max_black=n_black, max_gray=n_gray, size_mm=size_mm, notes=notes, face=face, crop=not cropped
+            bgr, max_black=n_black, max_gray=n_gray, size_mm=size_mm, notes=notes, face=face,
+            crop=not cropped, detail=detail,
         )
     elif style == 'pro':
-        black_polys, gray_polys = _pro_portrait_paths(bgr, max_black=n_black, max_gray=n_gray, size_mm=size_mm)
+        black_polys, gray_polys = _pro_portrait_paths(bgr, max_black=n_black, max_gray=n_gray, size_mm=size_mm,
+                                                     line_threshold=0.18 if detail else 0.22, detail=detail)
     elif style == 'ehsv':
         from .ehsv import ehsv_portrait_paths
-        black_polys, gray_polys = ehsv_portrait_paths(bgr, max_black=n_black, size_mm=size_mm, face=face)
+        black_polys, gray_polys = ehsv_portrait_paths(bgr, max_black=n_black, size_mm=size_mm, face=face, detail=detail)
     elif style == 'trace':
-        from .trace import trace_paths
-        black_polys, green_polys = trace_paths(bgr, max_black=n_black, max_green=n_gray, size_mm=size_mm)
-        gray_polys = []
+        from .trace import trace_inks
+        layers = trace_inks(bgr, max_black=n_black, max_accent=n_gray, size_mm=size_mm, detail=detail)
+        black_polys, gray_polys = layers['black'], layers['gray']
+        green_polys, orange_polys = layers['green'], layers['orange']
     elif style == 'pixel':
         from .pixel import pixel_portrait_paths
         pixel_by_color = pixel_portrait_paths(
@@ -2034,15 +2080,19 @@ def convert_portrait(
         hair_top_v, hair_bot_v, chin_v = _detect_face_ratios(gray, face_box=face_box)
 
         if style == 'sketch' and lineart_available():
-            # The model's drawing with fainter lines kept and no hatching: a pencil sketch.
-            black_polys, gray_polys = _pro_portrait_paths(bgr, max_black=n_black, max_gray=0, size_mm=size_mm,
-                                                          line_threshold=0.15)
+            black_polys, gray_polys = _pro_portrait_paths(
+                bgr, max_black=n_black, max_gray=min(105, n_gray) if detail else 0, size_mm=size_mm,
+                line_threshold=0.12 if detail else 0.15, detail=detail,
+            )
         elif style == 'sketch':
-            black_polys, gray_polys = _sketch_portrait_paths(bgr, fg, face_box, face_skin, max_black=n_black, max_gray=n_gray)
+            black_polys, gray_polys = _sketch_portrait_paths(bgr, fg, face_box, face_skin, max_black=n_black,
+                                                           max_gray=n_gray, detail=detail)
         elif style == 'fine':
-            black_polys, gray_polys = _fine_pen_paths(bgr, fg, face_box, face_skin, chin_v, max_black=n_black, max_gray=n_gray)
+            black_polys, gray_polys = _fine_pen_paths(bgr, fg, face_box, face_skin, chin_v, max_black=n_black,
+                                                     max_gray=n_gray, detail=detail)
         else:
-            black_polys, gray_polys = _marker_paths(smooth, gray, fg, hair_top_v, hair_bot_v, chin_v, max_black=n_black, max_gray=n_gray)
+            black_polys, gray_polys = _marker_paths(smooth, gray, fg, hair_top_v, hair_bot_v, chin_v, max_black=n_black,
+                                                   max_gray=n_gray, detail=detail)
 
     if style in ('fine', 'marker'):
         # These styles work in fractions of the image width and height; the sheet layout scales both
@@ -2058,6 +2108,11 @@ def convert_portrait(
         black_polys = black_polys[:max(0, max_black)]
     if max_gray is not None:
         gray_polys = gray_polys[:max(0, max_gray)]
+    if detail and style in ('sketch', 'fine', 'marker'):
+        if style in ('fine', 'marker'):
+            black_polys = _join_detail_lines(black_polys, gray_polys, size_mm)
+        black_polys = _order_strokes_tsp(black_polys)
+        gray_polys = _order_strokes_tsp(gray_polys)
 
     items: list[dict] = []
     for color_name, polys in (('black', black_polys), ('gray', gray_polys), ('green', green_polys), ('orange', orange_polys)):
@@ -2082,6 +2137,8 @@ def convert_portrait(
         stats['green'] = len(green_polys)
     elif style == 'trace':
         stats['green'] = len(green_polys)
+        if detail:
+            stats.update(gray=len(gray_polys), orange=len(orange_polys))
     elif style == 'pixel':
         stats['gray'] = len(gray_polys)
         stats['green'] = len(green_polys)

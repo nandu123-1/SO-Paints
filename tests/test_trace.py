@@ -13,6 +13,37 @@ from portrait.trace import trace_paths
 
 
 class TraceStyleTests(unittest.TestCase):
+    def test_high_trace_keeps_isolated_pupil(self):
+        from portrait.trace import trace_inks
+
+        image = Image.new('RGB', (600, 420), 'white')
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((100, 60, 500, 360), outline='black', width=5)
+        draw.ellipse((296, 196, 304, 204), fill='black')
+        bgr = np.asarray(image)[..., ::-1].copy()
+        result = trace_inks(bgr, max_black=50, max_accent=20, detail=True)
+        pupil = [path for path in result['black'] if all(abs(point[0] - .5) < .02 for point in path)]
+        self.assertEqual(len(pupil), 1)
+        self.assertGreater(len(pupil[0]), 12)
+
+    def test_high_quality_keeps_all_four_inks(self):
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / 'four-colors.png'
+            out = Path(folder) / 'strokes.json'
+            image = Image.new('RGB', (600, 420), (250, 245, 233))
+            draw = ImageDraw.Draw(image)
+            for index, ink in enumerate(convert.INK.values()):
+                y = 80 + 75 * index
+                draw.line((80, y, 520, y), fill=ink, width=7)
+            image.save(src)
+
+            standard = convert_portrait(src, out, style='trace', quality='standard')
+            self.assertNotIn('orange', standard)
+            result = convert_portrait(src, out, style='trace')
+            expected = {'black', 'gray', 'green', 'orange'}
+            self.assertEqual({color for color, _, _ in strokes(out)}, expected)
+            self.assertTrue(all(result[color] == 1 for color in expected))
+
     def test_thick_black_line_gives_single_centreline_stroke(self):
         # A 12-px thick black line on cream paper must produce ONE centreline stroke, not two outlines.
         img = Image.new('RGB', (480, 360), (250, 246, 234))

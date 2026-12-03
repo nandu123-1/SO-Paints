@@ -84,6 +84,8 @@ python -m unittest discover -s tests -v
 
 ## Custom Pen Holder, Photo-to-Sketch & USB Camera
 
+**High** is the default conversion quality in the CLI and desktop panel. It keeps finer features and uses longer stroke budgets where the image has detail worth drawing. Select **Standard** or pass `--quality standard` for the original rendering. See the [style guide](docs/hardware.md#conversion-quality) for the stroke and marker choices.
+
 Built on top of the original SO-101 follower workflow:
 
 - **3D-Printed Quick-Swap Pen Holder (`cad/`)**: Print [`cad/SO101_PenHolder_PrintPlate.3mf`](cad/SO101_PenHolder_PrintPlate.3mf) (`SO101_PenHolder_Body` + `SO101_Thumbscrew_M8`) and swap it onto the `wrist_roll` horn using the same 4 screws (leaving the unbolted gripper servo plugged into the bus cable for `SO101Follower` connection).
@@ -102,7 +104,7 @@ Built on top of the original SO-101 follower workflow:
   .venv/bin/python -m portrait sim --mount pen-holder --strokes out/my_sketch.json --nib-width 2 --out out/sim_my_sketch
   ```
 - **Pixel Art Style (`--style pixel`)**:
-  **Portrait** crops around a detected face. **Whole** keeps the composition and uses ink coverage to retain thin outlines and colour accents. Both use the four supported markers and blank paper. Grid size is adjustable from 8 to 72 cells on the long edge. The defaults are 28 for portrait and 48 for whole. The drawing-time estimate defaults to a 35-minute target and excludes marker swaps and registration.
+  **Portrait** crops around a detected face. **Whole** keeps the composition and uses ink coverage to retain thin outlines and colour accents. Both use the four supported markers and blank paper. Grid size is adjustable from 8 to 72 cells on the long edge. High defaults to 40 for portrait and 64 for whole, with a 45-minute motor-time target. Motor time excludes marker swaps and registration.
   ```sh
   .venv/bin/python -m portrait convert assets/simulation.png --style pixel --pixel-mode whole \
     --pixel-grid 72 --pixel-minutes 38 --out out/roscon-demo/strokes.json --preview out/roscon-demo/preview.png
