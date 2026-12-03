@@ -7,7 +7,7 @@ import math
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageDraw, ImageOps, UnidentifiedImageError
 
 from .path import resolve_size, strokes
 
@@ -29,6 +29,24 @@ def _cv2():
             "Image conversion requires OpenCV (cv2). Install opencv-python-headless or run with lelab."
         ) from exc
     return cv2
+
+
+def load_picture(image_path) -> np.ndarray:
+    """Decode an upright BGR image and composite transparency over blank paper."""
+    cv2 = _cv2()
+    try:
+        with Image.open(image_path) as source:
+            rgba = ImageOps.exif_transpose(source).convert('RGBA')
+    except UnidentifiedImageError:
+        bgr = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
+        if bgr is not None:
+            return bgr
+        raise ValueError('Could not decode this image. Export it as JPEG, PNG, or WebP and try again.') from None
+    except Image.DecompressionBombError:
+        raise ValueError('This image is too large to convert. Resize it and try again.') from None
+    paper = Image.new('RGBA', rgba.size, 'white')
+    paper.alpha_composite(rgba)
+    return cv2.cvtColor(np.asarray(paper), cv2.COLOR_RGBA2BGR)
 
 
 def colour_space() -> str:
@@ -340,6 +358,47 @@ def _detect_face_region(bgr: np.ndarray, fg: np.ndarray) -> tuple[tuple[int, int
             face_skin = cv2.bitwise_and(face_skin, fg)
             return (fx, fy, fw, chin_y - fy), face_skin
     return None, None
+
+
+def _landmark_face_region(fg, face):
+    cv2 = _cv2()
+    phase = np.linspace(0, 2 * np.pi, 64, endpoint=False)
+    chin = float(face.uv((face.mouth_a + face.mouth_b) / 2)[1]) + .58
+    horizontal = np.clip(-.85 * face.uv(face.nose)[0], -.4, .4)
+    mid = (chin - .95) / 2
+    oval = np.column_stack((horizontal + 1.18 * np.cos(phase), mid + (chin - mid) * np.sin(phase)))
+    mask = np.zeros_like(fg)
+    cv2.fillConvexPoly(mask, face.img(oval).round().astype(np.int32), 255)
+    return cv2.boundingRect(mask), cv2.bitwise_and(mask, fg)
+
+
+def _eye_accents(bgr, face, polylines, size_mm):
+    """Keep small dark eye marks that would otherwise vanish when contours are cleaned."""
+    from .cartoon import _pupil, _spiral_dot
+
+    if not polylines:
+        return []
+    h, w = bgr.shape[:2]
+    norm = max(h, w)
+    box = resolve_size(size_mm)
+    span = np.maximum(np.ptp(np.concatenate(polylines), axis=0), 1e-6)
+    mm_per_pixel = float(np.min((box - np.minimum(10.0, box * .10)) / span)) / norm
+    gray = _cv2().GaussianBlur(brightness(bgr), (3, 3), 0)
+    accents = []
+    for eye in (face.eye_a, face.eye_b):
+        x, y = eye.round().astype(int)
+        if not (0 <= x < w and 0 <= y < h):
+            continue
+        r = max(2, round(.13 * face.d))
+        patch = gray[max(0, y-r):min(h, y+r+1), max(0, x-r):min(w, x+r+1)]
+        if patch.size == 0 or np.ptp(np.percentile(patch, [10, 85])) < 23:
+            continue
+        centre = face.img(_pupil(gray, face, face.uv(eye)))
+        radius = .033 * face.d
+        dot = _spiral_dot(centre, radius, radius / 2.4)
+        if np.all(dot >= 0) and np.all(dot < [w, h]) and _poly_arc_mm(dot * mm_per_pixel) >= 3.85:
+            accents.append((dot / norm).round(5).tolist())
+    return accents
 
 
 def _detect_face_ratios(gray: np.ndarray, face_box: tuple[int, int, int, int] | None = None) -> tuple[float, float, float]:
@@ -1682,6 +1741,7 @@ def _pro_portrait_paths(
     size_mm=None,
     line_threshold: float = 0.22,
     detail: bool = False,
+    face=None,
 ) -> tuple[list[list[list[float]]], list[list[list[float]]]]:
     """Generate clean, arm-ready black contour strokes and sparse gray tonal hatching.
 
@@ -1693,12 +1753,18 @@ def _pro_portrait_paths(
     norm = float(max(w, h))
     fg, face_box, regions = _pro_foreground_and_regions(bgr)
     from .cartoon import detect_face, subject_mask
-    face = detect_face(bgr)
+    if face is None:
+        face = detect_face(bgr)
     if face is not None:
         # The landmark-seeded silhouette rejects busy backgrounds the colour-based mask let in.
         person = subject_mask(bgr, face).astype(np.uint8) * 255
         fg = person
-        regions = {k: cv2.bitwise_and(v, person) for k, v in regions.items()}
+        if detail:
+            from .ehsv import _face_regions
+            regions = _face_regions(person, face)
+            face_box, _ = _landmark_face_region(person, face)
+        else:
+            regions = {k: cv2.bitwise_and(v, person) for k, v in regions.items()}
     dark = lineart_darkness(bgr)
 
     fg_ys, fg_xs = np.where(fg > 0)
@@ -1979,11 +2045,7 @@ def convert_portrait(
         style = 'trace'
     cv2 = _cv2()
     if style == 'pixel' or detail:
-        with Image.open(image_path) as source:
-            rgba = ImageOps.exif_transpose(source).convert('RGBA')
-        paper = Image.new('RGBA', rgba.size, 'white')
-        paper.alpha_composite(rgba)
-        bgr = cv2.cvtColor(np.asarray(paper), cv2.COLOR_RGBA2BGR)
+        bgr = load_picture(image_path)
     else:
         bgr = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
         if bgr is None:
@@ -2002,11 +2064,15 @@ def convert_portrait(
     notes: dict = {}
     cropped = False
     face = None
-    if style in ('cartoon', 'jensen', 'ehsv') or (style in ('pro', 'sketch') and lineart_available()):
-        # Find the face and crop head and shoulders on the full-resolution photo, then resize: shrinking
-        # first threw away most of a sharp photo's face (eyes 196 px apart became 78 px).
-        from .cartoon import crop_to_bust, detect_face_any_size
-        face = detect_face_any_size(bgr)
+    portrait_styles = ('sketch', 'fine', 'marker', 'pro', 'cartoon', 'jensen', 'ehsv')
+    legacy_crop = style in ('cartoon', 'jensen', 'ehsv') or (style in ('pro', 'sketch') and lineart_available())
+    if (detail and style in portrait_styles) or legacy_crop:
+        from .cartoon import crop_to_bust, detect_face_any_size, find_portrait, lift_portrait_shadows
+        if detail:
+            bgr, face = find_portrait(bgr)
+            notes['face'] = 'detected' if face is not None else 'source contours'
+        else:
+            face = detect_face_any_size(bgr)
         if face is not None:
             if style == 'jensen':
                 bgr, face = crop_to_bust(bgr, face, below=1.65, side=3.3, top=-3.15, pad_bg=True)
@@ -2014,6 +2080,8 @@ def convert_portrait(
                 below, side = (1.25, 2.9) if style == 'cartoon' else (1.5, 3.0)
                 bgr, face = crop_to_bust(bgr, face, below=below, side=side)
             cropped = True
+            if detail:
+                bgr = lift_portrait_shadows(bgr)
     if not cropped and style != 'pixel':
         # 760 px wide as before, but never taller than 1600 px (a 100x2000 strip became 760x15200), and
         # with the exact aspect ratio (the old 64 px floor squashed very wide pictures).
@@ -2048,7 +2116,8 @@ def convert_portrait(
         )
     elif style == 'pro':
         black_polys, gray_polys = _pro_portrait_paths(bgr, max_black=n_black, max_gray=n_gray, size_mm=size_mm,
-                                                     line_threshold=0.18 if detail else 0.22, detail=detail)
+                                                     line_threshold=0.18 if detail else 0.22, detail=detail,
+                                                     face=face if detail else None)
     elif style == 'ehsv':
         from .ehsv import ehsv_portrait_paths
         black_polys, gray_polys = ehsv_portrait_paths(bgr, max_black=n_black, size_mm=size_mm, face=face, detail=detail)
@@ -2067,22 +2136,29 @@ def convert_portrait(
             max_gray=max_gray,
             max_minutes=pixel_minutes,
             size_mm=size_mm,
+            detail=detail,
         )
         black_polys = pixel_by_color['black']
         gray_polys = pixel_by_color['gray']
         green_polys = pixel_by_color['green']
         orange_polys = pixel_by_color['orange']
     else:
-        fg = _foreground_mask(bgr, keep_top_title=keep_top_title)
         smooth = cv2.bilateralFilter(bgr, d=7, sigmaColor=40, sigmaSpace=40)
         gray = brightness(smooth)
-        face_box, face_skin = _detect_face_region(bgr, fg)
+        if detail and face is not None:
+            from .cartoon import subject_mask
+            fg = subject_mask(bgr, face).astype(np.uint8) * 255
+            face_box, face_skin = _landmark_face_region(fg, face)
+        else:
+            fg = _foreground_mask(bgr, keep_top_title=keep_top_title)
+            face_box, face_skin = _detect_face_region(bgr, fg)
         hair_top_v, hair_bot_v, chin_v = _detect_face_ratios(gray, face_box=face_box)
 
         if style == 'sketch' and lineart_available():
             black_polys, gray_polys = _pro_portrait_paths(
                 bgr, max_black=n_black, max_gray=min(105, n_gray) if detail else 0, size_mm=size_mm,
                 line_threshold=0.12 if detail else 0.15, detail=detail,
+                face=face if detail else None,
             )
         elif style == 'sketch':
             black_polys, gray_polys = _sketch_portrait_paths(bgr, fg, face_box, face_skin, max_black=n_black,
@@ -2108,6 +2184,11 @@ def convert_portrait(
         black_polys = black_polys[:max(0, max_black)]
     if max_gray is not None:
         gray_polys = gray_polys[:max(0, max_gray)]
+    if detail and face is not None and style in ('sketch', 'fine', 'marker', 'pro', 'ehsv'):
+        accents = _eye_accents(bgr, face, black_polys + gray_polys, size_mm)
+        if accents:
+            cap = n_black if max_black is not None else len(black_polys) + len(accents)
+            black_polys = _order_strokes_tsp((accents + black_polys)[:max(0, cap)])
     if detail and style in ('sketch', 'fine', 'marker'):
         if style in ('fine', 'marker'):
             black_polys = _join_detail_lines(black_polys, gray_polys, size_mm)

@@ -25,6 +25,8 @@ Choose **pixel** to enable the pixel options. In High quality, **Portrait** crop
 
 `convert --quality high` is the default. Use the preview at your intended paper size to judge spacing before drawing. The estimate reports motor time and varies by image.
 
+For a person photo, upload JPEG, PNG, or WebP and choose **Pro** for a faithful line drawing, **Jensen** for a stylized portrait with the green heart, or **Pixel → Portrait** for pixel art. High quality applies phone orientation, searches for off-centre faces, and lifts shadows in strongly underexposed portraits. If face detection is inconclusive, Cartoon and Jensen use source contours. Crop a group photo first if you want a specific person.
+
 | Style | High-quality rendering |
 | --- | --- |
 | Sketch | Finer pencil lines and light gray tonal strokes, with tighter hair detail in the local fallback |

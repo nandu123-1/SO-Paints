@@ -178,7 +178,7 @@ class App:
             ('id', (robot_ids() or [''])[0]), ('port', (serial_ports() or [''])[0]), ('color', 'black'),
             ('strokes', ''), ('mode', 'air'), ('start', '0'), ('count', '1'), ('z_offset', '0'),
             ('mount', 'gripper'), ('pen_extension', ''), ('style', 'cartoon'), ('max_black', ''),
-            ('pixel_grid', ''), ('pixel_mode', 'whole'), ('pixel_minutes', ''), ('quality', 'high'),
+            ('pixel_grid', ''), ('pixel_mode', 'portrait'), ('pixel_minutes', ''), ('quality', 'high'),
             ('size_pct', '100'), ('dx', '0'), ('dy', '0'))}
         self.b = {name: tk.BooleanVar(value=False) for name in ('resume', 'go_start', 'execute', 'quick', 'sim_after')}
 

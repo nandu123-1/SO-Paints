@@ -35,6 +35,7 @@ PROMPT = (
 DETAIL_PROMPT = (
     'Create a carefully composed, recognisable head-and-shoulders portrait from this source photo, '
     'using only black ink, neutral mid-grey ink, leaf-green ink and warm orange ink on an untextured white sheet. '
+    'When several people are visible, draw the primary subject with the largest clear face. '
     'Keep the same expression and preserve the individual eye, brow, nose, mouth, hair and glasses shapes. '
     'Use crisp, continuous black outlines with open white highlights. Build volume with separate curving hair strokes '
     'and parallel grey hatching in the neck, hair and clothing. Keep a little white space between neighboring lines, '
@@ -56,15 +57,13 @@ def api_key(explicit: str | None = None) -> str:
 
 def _encode_photo(image_path: Path, max_side: int = 1536) -> tuple[str, str]:
     """JPEG bytes (base64) of the photo, at most max_side pixels, to keep the request small."""
-    from .convert import _cv2
+    from .convert import _cv2, load_picture
     cv2 = _cv2()
-    img = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
-    if img is None:
-        raise FileNotFoundError(f'Could not read image: {image_path}')
+    img = load_picture(image_path)
     h, w = img.shape[:2]
     k = min(1.0, max_side / float(max(h, w)))
     if k < 1.0:
-        img = cv2.resize(img, (round(w * k), round(h * k)), interpolation=cv2.INTER_AREA)
+        img = cv2.resize(img, (max(1, round(w * k)), max(1, round(h * k))), interpolation=cv2.INTER_AREA)
     ok, buf = cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, 92])
     if not ok:
         raise RuntimeError('could not encode the photo as JPEG')

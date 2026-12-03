@@ -81,7 +81,7 @@ class CartoonStyle(unittest.TestCase):
             Image.fromarray(drawn_person(glasses=False)[..., ::-1]).save(image)
             result = convert_portrait(image, out, style='cartoon', preview_path=Path(tmp) / 'p.png.preview.png')
             items = json.loads(out.read_text())
-            self.assertIn(result['face'], ('detected', 'estimated'))
+            self.assertIn(result['face'], ('detected', 'source contours'))
             self.assertTrue(items)
             self.assertTrue(all(s['color'] == 'black' for s in items))
             self.assertLess(result['estimated_minutes'], 20.0)

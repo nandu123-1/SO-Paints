@@ -100,6 +100,77 @@ def detect_face_any_size(bgr: np.ndarray, max_side: int = 1280) -> Face | None:
     return Face(face.eye_a / k, face.eye_b / k, face.nose / k, face.mouth_a / k, face.mouth_b / k, face.detected)
 
 
+def find_portrait(bgr: np.ndarray) -> tuple[np.ndarray, Face | None]:
+    """Return an upright source and the best available landmarks for the primary subject."""
+    cv2 = _cv2()
+    h, w = bgr.shape[:2]
+    if min(h, w) < 32 or max(h, w) > 32 * min(h, w):
+        return bgr, None
+    face = detect_face_any_size(bgr)
+    if _is_upright(face):
+        return bgr, face
+
+    # Boost only the detector's input, keeping the original colours for the drawing.
+    scale = min(1.0, 960.0 / max(h, w))
+    small = cv2.resize(bgr, (max(32, round(w * scale)), max(32, round(h * scale))),
+                       interpolation=cv2.INTER_AREA) if scale < 1 else bgr
+    ycc = cv2.cvtColor(small, cv2.COLOR_BGR2YCrCb)
+    ycc[..., 0] = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(ycc[..., 0])
+    face = detect_face(cv2.cvtColor(ycc, cv2.COLOR_YCrCb2BGR))
+    if _is_upright(face):
+        return bgr, _remap_face(face, np.array([w / small.shape[1], h / small.shape[0]]), (0, 0))
+
+    # Searching overlapping crops recovers small faces that disappear when a large photo is resized.
+    if max(h, w) >= 1000:
+        tile_w, tile_h = round(w * .58), round(h * .58)
+        found = []
+        if min(tile_w, tile_h) >= 32:
+            for y in (0, h - tile_h):
+                for x in (0, w - tile_w):
+                    hit = detect_face_any_size(bgr[y:y + tile_h, x:x + tile_w])
+                    if _is_upright(hit):
+                        found.append(_remap_face(hit, 1.0, (x, y)))
+        if found:
+            return bgr, max(found, key=lambda item: item.d)
+
+    # Some exported screenshots carry sideways pixels with no EXIF orientation.
+    for rotation in (cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_90_COUNTERCLOCKWISE, cv2.ROTATE_180):
+        probe = cv2.rotate(small, rotation)
+        face = detect_face(probe)
+        if _is_upright(face):
+            upright = cv2.rotate(bgr, rotation)
+            scale_xy = np.array([upright.shape[1] / probe.shape[1], upright.shape[0] / probe.shape[0]])
+            return upright, _remap_face(face, scale_xy, (0, 0))
+    return bgr, None
+
+
+def _is_upright(face: Face | None) -> bool:
+    if face is None:
+        return False
+    dx, dy = face.eye_b - face.eye_a
+    mouth = (face.mouth_a + face.mouth_b) / 2
+    return abs(dy) <= 1.35 * dx and mouth[1] > face.origin[1] + .15 * face.d
+
+
+def _remap_face(face: Face, scale, offset) -> Face:
+    points = (face.eye_a, face.eye_b, face.nose, face.mouth_a, face.mouth_b)
+    return Face(*(point * scale + offset for point in points), detected=face.detected)
+
+
+def lift_portrait_shadows(bgr: np.ndarray) -> np.ndarray:
+    """Recover visible detail in very dark photos while keeping black and white endpoints."""
+    cv2 = _cv2()
+    ycc = cv2.cvtColor(bgr, cv2.COLOR_BGR2YCrCb)
+    luminance = ycc[..., 0]
+    low, high = np.percentile(luminance[::4, ::4], (10, 94))
+    if not (18 < high < 145 and high - low > 16):
+        return bgr
+    gamma = max(.53, math.log(177 / 255) / math.log(high / 255))
+    lookup = np.round(255 * (np.arange(256) / 255) ** gamma).astype(np.uint8)
+    ycc[..., 0] = cv2.LUT(luminance, lookup)
+    return cv2.cvtColor(ycc, cv2.COLOR_YCrCb2BGR)
+
+
 def estimate_face(fg: np.ndarray) -> Face | None:
     """Fallback landmarks from the subject silhouette: a frontal face in the upper part of the head."""
     rows = np.flatnonzero(fg.any(axis=1))
@@ -382,7 +453,8 @@ def subject_mask(bgr: np.ndarray, face: Face) -> np.ndarray:
     sh, sw = max(32, int(h * scale)), max(32, int(w * scale))
     small = cv2.resize(bgr, (sw, sh), interpolation=cv2.INTER_AREA)
     yy, xx = np.mgrid[0:sh, 0:sw].astype(np.float64)
-    uv = face.uv(np.stack([xx / scale, yy / scale], axis=-1))
+    xy_scale = np.array([w / sw, h / sh])
+    uv = face.uv(np.stack([xx, yy], axis=-1) * xy_scale)
     u, v = uv[..., 0], uv[..., 1]
     nose_u = face.uv(face.nose)[0]
     u0 = float(np.clip(-0.9 * nose_u, -0.45, 0.45))
@@ -408,7 +480,7 @@ def subject_mask(bgr: np.ndarray, face: Face) -> np.ndarray:
     fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
     fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
     num, labels = cv2.connectedComponents(fg)
-    centre = face.img(np.array([u0, 0.6])) * scale
+    centre = face.img(np.array([u0, 0.6])) / xy_scale
     cx, cy = int(np.clip(centre[0], 0, sw - 1)), int(np.clip(centre[1], 0, sh - 1))
     if num > 1 and labels[cy, cx] > 0:
         fg = np.where(labels == labels[cy, cx], 255, 0).astype(np.uint8)
@@ -1175,7 +1247,7 @@ def _cartoon_paths_impl(
     jensen_style: bool = False,
     detail: bool = False,
 ) -> tuple[list, list, list]:
-    from .convert import _order_strokes_tsp, _pro_foreground_and_regions
+    from .convert import _order_strokes_tsp, _pro_foreground_and_regions, _pro_portrait_paths
     from .path import resolve_size
 
     if face is None:
@@ -1195,6 +1267,17 @@ def _cartoon_paths_impl(
     box = resolve_size(size_mm)
     span = np.array([max(1, np.ptp(xs)), max(1, np.ptp(ys))], dtype=float) if len(xs) else np.array([w, h], float)
     mm_per_px = float(np.min((box - np.minimum(10.0, box * 0.10)) / span))
+    if face is None and detail:
+        if notes is not None:
+            notes['face'] = 'source contours'
+        black, gray = _pro_portrait_paths(
+            bgr, max_black=max_black, max_gray=max_gray if jensen_style else 0, size_mm=size_mm,
+            detail=True, line_threshold=.18,
+        )
+        # A silhouette can position the decorative heart without supplying invented facial features.
+        anchor = estimate_face(fg) if jensen_style else None
+        heart = _heart_halo(anchor, fg, 0.0, w, h, mm_per_px, detail=True) if anchor else []
+        return black, gray, _order_strokes_tsp(_normalize_lines(heart, mm_per_px, norm))
     art = build(bgr, fg, face, mm_per_px=mm_per_px, jensen_style=jensen_style, detail=detail)
     if notes is not None:
         notes.update(art.notes)

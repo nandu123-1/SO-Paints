@@ -7,7 +7,7 @@ from collections import defaultdict
 
 import numpy as np
 
-from .cartoon import Face, _glasses, detect_face_any_size, subject_mask
+from .cartoon import Face, _glasses, detect_face_any_size, find_portrait, lift_portrait_shadows, subject_mask
 from .convert import INK, _cv2, _order_strokes_tsp, _poly_len, colour_features, estimate_minutes
 from .ehsv import _face_regions
 from .path import COLORS, resolve_size
@@ -161,6 +161,7 @@ def quantize_pixel_grid(
     *,
     pixel_grid: int | None = None,
     mode: str = 'portrait',
+    detail: bool = False,
 ) -> tuple[list[list[str | None]], int, int, float]:
     """Quantize an image into square cells assigned to COLORS or None (blank paper).
 
@@ -178,9 +179,14 @@ def quantize_pixel_grid(
         rows, cols = max(1, round(grid * h / norm)), max(1, round(grid * w / norm))
         return _whole_image_cells(bgr, rows, cols, pal_lab), rows, cols, float(grid)
 
-    face = detect_face_any_size(bgr)
+    if detail:
+        bgr, face = find_portrait(bgr)
+    else:
+        face = detect_face_any_size(bgr)
     if face is not None:
         crop, cf = _bust_crop_sym(bgr, face)
+        if detail:
+            crop = lift_portrait_shadows(crop)
         fg = _portrait_foreground(crop, cf)
         regions = _face_regions(fg.astype(np.uint8) * 255, cf)
         glasses = _glasses(cf, cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY))
@@ -530,6 +536,7 @@ def pixel_portrait_paths(
     *,
     pixel_grid: int | None = None,
     mode: str = 'portrait',
+    detail: bool = False,
     max_black: int | None = None,
     max_gray: int | None = None,
     max_green: int | None = None,
@@ -541,7 +548,7 @@ def pixel_portrait_paths(
     """Convert BGR image to per-colour normalised polylines in pixel-art style."""
     if max_minutes is not None and (not math.isfinite(max_minutes) or max_minutes <= 0):
         raise ValueError('--pixel-minutes must be positive and finite')
-    grid_c, rows, cols, norm = quantize_pixel_grid(bgr, pixel_grid=pixel_grid, mode=mode)
+    grid_c, rows, cols, norm = quantize_pixel_grid(bgr, pixel_grid=pixel_grid, mode=mode, detail=detail)
     coords = [(r, c) for r in range(rows) for c in range(cols) if grid_c[r][c] is not None]
     if not coords:
         return {c: [] for c in COLORS}
