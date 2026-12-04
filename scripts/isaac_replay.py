@@ -30,13 +30,14 @@ def urdf_radians(degrees):
 class IsaacBus:
     """The bus registers used by portrait.hardware.follow, in portrait degrees."""
 
-    def __init__(self, arm, step, stiffness, damping):
+    def __init__(self, arm, step, stiffness, damping, action_cls=None):
         self._arm = arm
         self._step = step
         self._indices = np.array([arm.get_dof_index(name) for name in JOINTS])
         self._controller = arm.get_articulation_controller()
         self._stiffness = stiffness
         self._damping = damping
+        self._action_cls = action_cls
 
     def read(self, register, motor, normalize=True):
         if motor not in JOINTS:
@@ -65,7 +66,10 @@ class IsaacBus:
         slots = [JOINTS.index(motor) for motor in values]
         degrees = np.array(list(values.values()), dtype=float)
         radians = np.deg2rad(degrees * JOINT_SIGN[slots] + JOINT_OFFSET_DEG[slots])
-        self._arm.set_joint_position_targets(radians, joint_indices=self._indices[slots])
+        if hasattr(self._arm, "set_joint_position_targets"):
+            self._arm.set_joint_position_targets(radians, joint_indices=self._indices[slots])
+        else:
+            self._arm.apply_action(self._action_cls(joint_positions=radians, joint_indices=self._indices[slots]))
         self._step()
 
     def enable_torque(self, motors):
@@ -129,6 +133,7 @@ def main():
         from isaacsim.core.api import World
         from isaacsim.core.prims import SingleArticulation, SingleRigidPrim
         from isaacsim.core.utils.extensions import enable_extension
+        from isaacsim.core.utils.types import ArticulationAction
         from isaacsim.core.utils.viewports import set_camera_view
         from omni.physx import get_physx_simulation_interface
         from pxr import Gf, PhysicsSchemaTools, PhysxSchema, Usd, UsdGeom, UsdLux, UsdPhysics, UsdShade
@@ -156,25 +161,56 @@ def main():
 
         enable_extension("isaacsim.asset.importer.urdf")
         app.update()
-        ok, config = omni.kit.commands.execute("URDFCreateImportConfig")
-        if not ok:
-            raise RuntimeError("Could not create URDF import config")
-        config.fix_base = True
-        config.merge_fixed_joints = False
-        config.import_inertia_tensor = True
-        config.self_collision = False
-        config.distance_scale = 1.0
-        config.create_physics_scene = False
-        ok, robot_path = omni.kit.commands.execute(
-            "URDFParseAndImportFile", urdf_path=str(args.urdf.resolve()), import_config=config
-        )
-        if not ok or not robot_path or not stage.GetPrimAtPath(robot_path):
-            raise RuntimeError(f"Could not import {args.urdf}; check its relative mesh paths")
-        prims = list(Usd.PrimRange(stage.GetPrimAtPath(robot_path)))
+        try:
+            enable_extension("omni.scene.optimizer.core")
+            enable_extension("isaacsim.robot.schema")
+            app.update()
+            from isaacsim.asset.importer.urdf import URDFImporter, URDFImporterConfig
+            from isaacsim.core.utils.stage import add_reference_to_stage
+
+            usd_dir = Path("out/isaac/urdf_usd")
+            usd_dir.mkdir(parents=True, exist_ok=True)
+            cfg = URDFImporterConfig()
+            cfg.urdf_path = str(args.urdf.resolve())
+            cfg.usd_path = str((usd_dir / f"{args.urdf.stem}.usd").resolve())
+            cfg.fix_base = True
+            cfg.merge_fixed_joints = False
+            cfg.allow_self_collision = False
+            output_usd = URDFImporter(cfg).import_urdf()
+            if not output_usd:
+                raise RuntimeError(f"Could not import {args.urdf}; check its relative mesh paths")
+            robot_prim = add_reference_to_stage(usd_path=str(output_usd), prim_path="/World/so101")
+            vsets = robot_prim.GetVariantSets()
+            if vsets.HasVariantSet("Physics"):
+                vset = vsets.GetVariantSet("Physics")
+                if "physx" in vset.GetVariantNames():
+                    vset.SetVariantSelection("physx")
+                elif "physics" in vset.GetVariantNames():
+                    vset.SetVariantSelection("physics")
+            robot_path = str(robot_prim.GetPath())
+        except ImportError:
+            ok, config = omni.kit.commands.execute("URDFCreateImportConfig")
+            if not ok:
+                raise RuntimeError("Could not create URDF import config")
+            config.fix_base = True
+            config.merge_fixed_joints = False
+            config.import_inertia_tensor = True
+            config.self_collision = False
+            config.distance_scale = 1.0
+            config.create_physics_scene = False
+            ok, robot_path = omni.kit.commands.execute(
+                "URDFParseAndImportFile", urdf_path=str(args.urdf.resolve()), import_config=config
+            )
+            if not ok or not robot_path or not stage.GetPrimAtPath(robot_path):
+                raise RuntimeError(f"Could not import {args.urdf}; check its relative mesh paths")
+        prims = list(Usd.PrimRange(stage.GetPrimAtPath(robot_path), Usd.TraverseInstanceProxies()))
         roots = [prim for prim in prims if prim.HasAPI(UsdPhysics.ArticulationRootAPI)]
         joints = {prim.GetName(): prim for prim in prims if prim.IsA(UsdPhysics.RevoluteJoint)}
         if len(roots) != 1 or not set((*JOINTS, "gripper")).issubset(joints):
-            raise RuntimeError("Expected one SO-101 articulation and all six revolute joints")
+            raise RuntimeError(
+                f"Expected one SO-101 articulation and all six revolute joints "
+                f"(roots={[str(r.GetPath()) for r in roots]}, joints={sorted(joints)})"
+            )
         gripper_path, = UsdPhysics.RevoluteJoint(joints["wrist_roll"]).GetBody1Rel().GetTargets()
         gripper_prim = stage.GetPrimAtPath(gripper_path)
         for name in (*JOINTS, "gripper"):
@@ -197,7 +233,21 @@ def main():
         nib.CreateRadiusAttr(NIB_RADIUS_M)
         tip_local = Gf.Vec3d(*tip_m.tolist())
         nib.AddTranslateOp().Set(tip_local)
-        nib.CreateDisplayColorAttr([(0.12, 0.12, 0.12)])
+        nib.CreateDisplayColorAttr([(0.08, 0.08, 0.10)])
+        # Visual-only pencil/marker gripped in the jaws (no CollisionAPI, zero physics impact)
+        cone = UsdGeom.Cone.Define(stage, gripper_path.AppendChild("PencilTip"))
+        cone.CreateAxisAttr("Z")
+        cone.CreateRadiusAttr(0.0048)
+        cone.CreateHeightAttr(0.016)
+        cone.AddTranslateOp().Set(Gf.Vec3d(tip_m[0], tip_m[1], tip_m[2] + 0.008))
+        cone.AddRotateXOp().Set(180.0)
+        cone.CreateDisplayColorAttr([(0.14, 0.14, 0.16)])
+        pencil = UsdGeom.Cylinder.Define(stage, gripper_path.AppendChild("PencilBody"))
+        pencil.CreateAxisAttr("Z")
+        pencil.CreateRadiusAttr(0.0052)
+        pencil.CreateHeightAttr(0.135)
+        pencil.AddTranslateOp().Set(Gf.Vec3d(tip_m[0], tip_m[1], tip_m[2] + 0.016 + 0.0675))
+        pencil.CreateDisplayColorAttr([(0.86, 0.18, 0.20)])
         for shape in (paper, nib):
             UsdPhysics.CollisionAPI.Apply(shape.GetPrim())
             collision = PhysxSchema.PhysxCollisionAPI.Apply(shape.GetPrim())
@@ -222,7 +272,17 @@ def main():
         PhysxSchema.PhysxContactReportAPI.Apply(gripper_prim).CreateThresholdAttr(0.0)
         if not args.headless:
             UsdLux.DomeLight.Define(stage, "/World/Light").CreateIntensityAttr(500.0)
-            set_camera_view(eye=[0.65, 0.60, 0.45], target=[0.21, 0, 0.06])
+            set_camera_view(eye=[0.42, 0.36, 0.34], target=[0.22, -0.02, -0.01])
+
+        ink_curves = UsdGeom.BasisCurves.Define(stage, "/World/InkStrokes")
+        ink_curves.CreateTypeAttr(UsdGeom.Tokens.linear)
+        ink_curves.CreateWrapAttr(UsdGeom.Tokens.nonperiodic)
+        ink_curves.CreateDisplayColorAttr([(0.05, 0.05, 0.07)])
+        ink_curves.SetWidthsInterpolation(UsdGeom.Tokens.constant)
+        ink_curves.CreateWidthsAttr([0.0018])
+        ink_polylines = []
+        ink_last_stroke = None
+        ink_last_xy = None
 
         arm = world.scene.add(SingleArticulation(str(roots[0].GetPath()), name="arm"))
         wrist = SingleRigidPrim(str(gripper_path), name="nib_link", reset_xform_properties=False)
@@ -233,7 +293,10 @@ def main():
         # Seed at the trajectory's initial hover. The drives handle all subsequent motion.
         arm.set_joint_positions(start, joint_indices=arm_indices)
         arm.set_joint_velocities(np.zeros_like(start), joint_indices=arm_indices)
-        arm.set_joint_position_targets(start, joint_indices=arm_indices)
+        if hasattr(arm, "set_joint_position_targets"):
+            arm.set_joint_position_targets(start, joint_indices=arm_indices)
+        else:
+            arm.apply_action(ArticulationAction(joint_positions=start, joint_indices=arm_indices))
 
         pair = {nib.GetPath(), paper.GetPath()}
         impulse_z = 0.0
@@ -262,20 +325,41 @@ def main():
             if not args.headless:
                 world.render()
 
-        bus = IsaacBus(arm, step_tick, args.stiffness, args.damping)
+        bus = IsaacBus(arm, step_tick, args.stiffness, args.damping, action_cls=ArticulationAction)
         measured = np.empty_like(q, dtype=float)
         height = np.empty(len(q))
         force = np.empty(len(q))
 
         def record(point):
+            nonlocal ink_last_stroke, ink_last_xy
             measured[point] = list(bus.sync_read("Present_Position", JOINTS).values())
             link_xyz, quat = wrist.get_world_pose()  # World position, scalar-first quaternion.
             w, x, y, z = quat.tolist()
             rotation = Gf.Rotation(Gf.Quatd(w, Gf.Vec3d(x, y, z)))
-            nib_z = link_xyz[2] + rotation.TransformDir(tip_local)[2]
+            nib_world = Gf.Vec3d(*link_xyz.tolist()) + rotation.TransformDir(tip_local)
+            nib_z = nib_world[2]
             # Height is the signed clearance of the sphere's lowest point.
             height[point] = 1000 * (nib_z - NIB_RADIUS_M - top_z)
             force[point] = peak_force
+
+            sid = int(stroke[point])
+            if drawing[point] and peak_force > 0.0:
+                p_ink = Gf.Vec3f(float(nib_world[0]), float(nib_world[1]), float(top_z + 0.0004))
+                if ink_last_stroke == sid and ink_polylines:
+                    if ink_last_xy is None or (abs(p_ink[0] - ink_last_xy[0]) + abs(p_ink[1] - ink_last_xy[1])) > 0.0003:
+                        ink_polylines[-1].append(p_ink)
+                        ink_last_xy = (p_ink[0], p_ink[1])
+                else:
+                    ink_polylines.append([p_ink])
+                    ink_last_stroke = sid
+                    ink_last_xy = (p_ink[0], p_ink[1])
+                valid = [pl for pl in ink_polylines if len(pl) >= 2]
+                if valid:
+                    ink_curves.GetPointsAttr().Set([pt for pl in valid for pt in pl])
+                    ink_curves.GetCurveVertexCountsAttr().Set([len(pl) for pl in valid])
+            else:
+                ink_last_stroke = None
+                ink_last_xy = None
 
         output = Path("out/isaac")
         output.mkdir(parents=True, exist_ok=True)
@@ -322,6 +406,11 @@ def main():
         }
         (output / "report.json").write_text(json.dumps(report, indent=2) + "\n")
         print(json.dumps(report, indent=2))
+    except Exception:
+        import traceback
+        traceback.print_exc(file=sys.__stderr__)
+        sys.__stderr__.flush()
+        raise
     finally:
         app.close()
 

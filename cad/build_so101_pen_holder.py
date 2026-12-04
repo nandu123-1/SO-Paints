@@ -249,13 +249,14 @@ def build_pen_holder_body() -> Part.Shape:
         App.Vector(0.0, 0.0, thread_start_z),
         z_vec,
     )
-    cuts.append(boss_pilot)
 
     thread_coil = _make_trapezoidal_thread_cutter(
         THREAD_PITCH, thread_len, FEMALE_MAJOR_DIA, FEMALE_MINOR_DIA, internal=True
     )
     thread_coil.translate(App.Vector(0.0, 0.0, thread_start_z))
+    # The helix goes first: cut after the pilot hole, OCC returns the solid unchanged.
     cuts.append(thread_coil)
+    cuts.append(boss_pilot)
 
     # Lead-in countersink chamfer cone at outer mouth of M8 boss
     lead_cone = Part.makeCone(

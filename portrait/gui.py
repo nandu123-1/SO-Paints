@@ -15,6 +15,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 from .model import MOUNTS
@@ -22,6 +23,7 @@ from .path import COLORS
 
 INK = {'black': '#222222', 'green': '#2e9d55', 'gray': '#8a8a8a', 'orange': '#e07a1f'}
 MODES = ('air', 'swatch', 'draw')
+PLAY_SPEEDS = ('1×', '5×', '20×', '50×', '100×')
 
 
 def serial_ports():
@@ -298,6 +300,21 @@ class App:
         self.canvas.pack(side='left', fill='both', expand=True)
         self.progress = tk.Text(top, width=46, height=12, wrap='word', font=('TkFixedFont', 9))
         self.progress.pack(side='left', fill='y', padx=(8, 0))
+
+        # Animated stroke preview: plays the selected colour in drawing order at the arm's pace.
+        play_bar = ttk.Frame(main)
+        play_bar.pack(fill='x', pady=(6, 0))
+        self.play_button = ttk.Button(play_bar, text='▶ Play strokes', command=self.play_toggle)
+        self.play_button.pack(side='left')
+        ttk.Button(play_bar, text='⏮ Reset', command=self.play_reset).pack(side='left', padx=(4, 0))
+        ttk.Label(play_bar, text='Speed').pack(side='left', padx=(12, 4))
+        self.play_speed = tk.StringVar(value='20×')
+        ttk.Combobox(play_bar, textvariable=self.play_speed, values=PLAY_SPEEDS, state='readonly',
+                     width=6).pack(side='left')
+        self.play_text = tk.StringVar(value='Play shows the selected colour stroke by stroke, in drawing order.')
+        ttk.Label(play_bar, textvariable=self.play_text, foreground='#555').pack(side='left', padx=(12, 0))
+        self.play = None
+        self.canvas_map = None
         self.console = tk.Text(main, height=13, wrap='word', background='#111', foreground='#ddd',
                                insertbackground='#ddd', font=('TkFixedFont', 9))
         self.console.pack(fill='x', pady=(8, 0))
@@ -385,6 +402,10 @@ class App:
         pad = 20
         scale = min((w - 2 * pad) / pw, (h - 2 * pad) / ph)
         ox, oy = (w - pw * scale) / 2, (h - ph * scale) / 2
+        # Redrawing clears the canvas, so an animation in progress starts again from its beginning.
+        self.canvas_map = (ox, oy, scale, pw, ph, s['color'], paths)
+        if self.play is not None:
+            self.play_stop(keep_text=True)
         c.create_rectangle(ox, oy, ox + pw * scale, oy + ph * scale, outline='#ddd')
         done = set(self.state['done']) if self.state else set()
         batch = set(self.batch_range())
@@ -405,6 +426,91 @@ class App:
             c.create_line(*[v for p in pts for v in p], fill=fill, width=width, capstyle='round')
         c.create_text(10, 10, anchor='nw', fill='#777', font=('TkDefaultFont', 9),
                       text=f'{s["color"]}: grey = finished, red = next batch ({len(batch)} strokes)')
+
+    # ------------------------------------------------------- stroke playback
+    def play_toggle(self):
+        if self.play and self.play['running']:
+            self.play['running'] = False
+            self.play_button.config(text='▶ Resume')
+            return
+        if self.play is None and not self.play_start():
+            return
+        self.play['running'] = True
+        self.play['wall'] = time.monotonic()
+        self.play_button.config(text='⏸ Pause')
+        self.root.after(30, self.play_tick)
+
+    def play_start(self):
+        from .playback import timeline, total
+        if not self.canvas_map:
+            return False
+        ox, oy, scale, pw, ph, color, paths = self.canvas_map
+        mine = [[(x * pw, y * ph) for x, y in xy] for c, _label, xy in paths if c == color]
+        mine = [pts for pts in mine if len(pts) >= 2]
+        if not mine:
+            self.play_text.set(f'No {color} strokes to play; pick the colour the picture uses.')
+            return False
+        moves = timeline(mine)
+        to_px = lambda p: (ox + p[0] * scale, oy + p[1] * scale)
+        c = self.canvas
+        c.delete('play')  # a finished playback left its drawing on the canvas
+        # Fade the static preview so the strokes being "drawn" stand out.
+        c.create_rectangle(0, 0, c.winfo_width(), c.winfo_height(), fill='#fbfaf7', stipple='gray75', outline='',
+                           tags='play')
+        self.play = dict(moves=moves, total=total(moves), t=0.0, next=0, running=False, wall=0.0,
+                         strokes=len(mine), to_px=to_px, ink=INK.get(color, '#242423'),
+                         partial=c.create_line(0, 0, 0, 0, fill=INK.get(color, '#242423'), width=2, tags='play'),
+                         pen=c.create_oval(0, 0, 0, 0, outline='', fill='#d62d20', tags='play'))
+        return True
+
+    def play_tick(self):
+        from .playback import clock, locate
+        p = self.play
+        if p is None or not p['running']:
+            return
+        now = time.monotonic()
+        speed = float(self.play_speed.get().rstrip('×') or 1)
+        p['t'] = min(p['total'], p['t'] + (now - p['wall']) * speed)
+        p['wall'] = now
+        c, to_px = self.canvas, p['to_px']
+        moves = p['moves']
+        current, pos, down = locate(moves, p['t'])
+        while p['next'] < current:  # finished moves become permanent lines
+            m = moves[p['next']]
+            if m.kind == 'draw':
+                c.create_line(*to_px(m.a), *to_px(m.b), fill=p['ink'], width=2, capstyle='round', tags='play')
+            elif m.kind == 'travel':
+                c.create_line(*to_px(m.a), *to_px(m.b), fill='#9bb7d4', dash=(3, 4), tags='play')
+            p['next'] += 1
+        m = moves[current]
+        c.coords(p['partial'], *to_px(m.a), *to_px(pos))
+        c.itemconfig(p['partial'], fill=p['ink'] if m.kind == 'draw' else '#9bb7d4',
+                     dash=() if m.kind == 'draw' else (3, 4))
+        x, y = to_px(pos)
+        r = 5 if down else 4
+        c.coords(p['pen'], x - r, y - r, x + r, y + r)
+        c.itemconfig(p['pen'], fill='#d62d20' if down else '#2d6cd6')
+        stroke = m.stroke + 1 if m.stroke >= 0 else p['strokes']
+        self.play_text.set(f'stroke {stroke}/{p["strokes"]} · {"pen down" if down else "pen up"} · '
+                           f'{clock(p["t"])} / {clock(p["total"])} at the arm\'s pace')
+        if p['t'] >= p['total']:
+            p['running'] = False
+            self.play_button.config(text='▶ Play again')
+            self.play_text.set(f'Done: {p["strokes"]} strokes in {clock(p["total"])} (planner timing).')
+            self.play = None  # the next Play starts from the beginning; the drawing stays visible
+            return
+        self.root.after(30, self.play_tick)
+
+    def play_stop(self, keep_text=False):
+        self.play = None
+        self.canvas.delete('play')
+        self.play_button.config(text='▶ Play strokes')
+        if not keep_text:
+            self.play_text.set('Play shows the selected colour stroke by stroke, in drawing order.')
+
+    def play_reset(self):
+        self.play_stop()
+        self.draw_preview()
 
     def paper_mm(self):
         """Taught sheet size of the selected profile, so the preview matches the page."""
