@@ -13,7 +13,7 @@ from .path import resolve_size, strokes
 
 INK = {'black': '#242423', 'green': '#45a35a', 'gray': '#888885', 'orange': '#de752a'}
 STYLES = ('sketch', 'fine', 'marker', 'pro', 'cartoon', 'jensen', 'vectorpd', 'ehsv', 'trace', 'gemini', 'remote', 'pixel')
-QUALITIES = ('high', 'standard')
+QUALITIES = ('high', 'standard', 'claude')
 _HIGH_CAPS = {
     'sketch': (650, 440), 'fine': (650, 230), 'marker': (350, 150),
     'pro': (480, 200), 'cartoon': (360, 0), 'jensen': (420, 150),
@@ -2016,11 +2016,24 @@ def convert_portrait(
     pixel_minutes: float | None = None,
     quality: str = 'high',
 ) -> dict[str, int | float]:
-    """Convert an input photo into claude-paints-jensen compatible strokes JSON."""
+    """Convert an input photo into stroke JSON for the SO-Paints planner."""
     if style not in STYLES:
         raise ValueError(f'unknown style {style!r}; expected one of {STYLES}')
     if quality not in QUALITIES:
         raise ValueError(f'unknown quality {quality!r}; expected one of {QUALITIES}')
+    if quality == 'claude':
+        # Claude draws the strokes itself from the photo (portrait/claude_art.py); the style is not used.
+        from .claude_art import claude_portrait_items
+        items = claude_portrait_items(image_path, size_mm=size_mm)
+        out = Path(out_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(items, indent=1) + '\n')
+        if preview_path is not None:
+            render_strokes_preview(out, preview_path, nib_width=2, size_mm=size_mm)
+        counts = {c: sum(1 for i in items if i['color'] == c) for c in ('black', 'gray', 'green', 'orange')}
+        est = round(estimate_minutes(items, size_mm=(136, 108) if size_mm is None else size_mm), 2)
+        return {**{c: n for c, n in counts.items() if n or c == 'black'}, 'total': len(items),
+                'estimated_minutes': est, 'artist': 'claude'}
     detail = quality == 'high' and style != 'vectorpd'
     if style == 'pixel':
         from .pixel import DEFAULT_MINUTES, WHOLE_GRID, validate_pixel_grid

@@ -6,6 +6,11 @@ dist/
 out/
 local/
 .env
+.env.*
+!.env.example
+.pytest_cache/
+.code-review-graph/
+*.FCBak
 .DS_Store
 
 # Downloaded by `python -m portrait fetch-models` (checksums pinned in portrait/models.py)

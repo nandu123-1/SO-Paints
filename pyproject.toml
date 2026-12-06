@@ -3,18 +3,23 @@ requires = ["setuptools>=69"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "claude-paints-jensen"
+name = "so-paints"
 version = "0.1.0"
-description = "Reproduce a four-marker portrait with an SO-101 follower"
+description = "Turn photos into pen drawings on a LeRobot SO-101 follower"
+readme = "README.md"
 requires-python = ">=3.12,<3.14"
 dependencies = ["numpy>=1.26,<3", "pillow>=10,<13", "mujoco==3.3.7"]
 
 [project.optional-dependencies]
 vision = ["opencv-python-headless>=4.8"]
 hardware = ["lerobot[feetech] @ https://github.com/huggingface/lerobot/archive/fe1c54594f6ba275fccf210b9f7b11f0e2324b89.tar.gz"]
+claude = ["anthropic"]
+
+[project.scripts]
+so-paints = "portrait.__main__:main"
 
 [tool.setuptools]
 packages = ["portrait"]
 
 [tool.setuptools.package-data]
-portrait = ["strokes.json", "models/*.onnx"]
+portrait = ["strokes.json", "models/face_detection_yunet_2023mar.onnx", "models/YuNet-LICENSE.txt"]

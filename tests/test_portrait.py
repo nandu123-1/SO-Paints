@@ -37,7 +37,7 @@ class RecordingBus:
     def sync_write(self,name,values,**kwargs):
         self.writes.append(values.copy())
         if not self.frozen:self.q.update(values)
-    def enable_torque(self,joints):
+    def enable_torque(self, joints, num_retry=0):
         self.enabled=True
 
 
@@ -1000,6 +1000,224 @@ class ResumeFromLogs(unittest.TestCase):
 
 
 class SafetyMargins(unittest.TestCase):
+    def test_stationary_uses_fresh_individual_reads_after_group_error(self):
+        pose = virtual_grid()[1, 0, 0]
+
+        class ParsingErrorBus(RecordingBus):
+            def sync_read(self, name, motors, **kwargs):
+                raise ConnectionError('motor 2: Parsing error')
+
+            def read(self, name, joint, **kwargs):
+                self.assert_position_register(name)
+                return self.q[joint]
+
+            def assert_position_register(self, name):
+                if name != 'Present_Position':
+                    raise AssertionError(name)
+
+        bus = ParsingErrorBus(pose)
+        with patch('portrait.hardware.time.sleep'):
+            np.testing.assert_allclose(hardware.stationary(bus), pose)
+        with self.assertRaisesRegex(ConnectionError, 'Parsing error'):
+            hardware.angles(bus)
+        self.assertFalse(bus.writes)
+
+    def test_motion_reports_failed_hold_after_bus_feedback_loss(self):
+        pose = virtual_grid()[1, 0, 0]
+
+        class LostFeedback(RecordingBus):
+            def sync_read(self, name, motors, **kwargs):
+                if self.enabled:
+                    raise ConnectionError('group feedback lost')
+                return super().sync_read(name, motors, **kwargs)
+
+            def read(self, name, joint, **kwargs):
+                if name == 'Present_Position' and self.enabled and joint == 'elbow_flex':
+                    raise ConnectionError('elbow no longer responds')
+                return self.q[joint] if name == 'Present_Position' else super().read(name, joint, **kwargs)
+
+        bus = LostFeedback(pose)
+        bus.enabled = False
+        with patch('portrait.hardware.time.sleep'), self.assertRaisesRegex(
+            ConnectionError, 'group feedback lost.*Could not verify a hold.*elbow_flex'
+        ):
+            hardware.follow(bus, np.stack([pose, pose + 1]), [False, False], [-1, 0], StringIO())
+        self.assertEqual(len(bus.writes), 1)
+        np.testing.assert_allclose(list(bus.writes[0].values()), pose)
+
+    def test_slew_stops_before_travel_if_elbow_torque_is_unconfirmed(self):
+        pose = virtual_grid()[1, 0, 0]
+
+        class ElbowOffBus(RecordingBus):
+            def read(self, name, joint, **kwargs):
+                if name == 'Torque_Enable' and joint == 'elbow_flex':
+                    return 0
+                return super().read(name, joint, **kwargs)
+
+        bus = ElbowOffBus(pose)
+        with patch('builtins.input'), patch('portrait.hardware.time.sleep'), \
+                patch.object(bus, 'enable_torque', wraps=bus.enable_torque) as enable:
+            with self.assertRaisesRegex(ConnectionError, r'Could not confirm arm torque on elbow_flex \(motor ID 3\)'):
+                hardware._slew_to_start(bus, pose + 2)
+        enable.assert_called_once_with(hardware.ARM, num_retry=1)
+        self.assertTrue(bus.writes)
+        for goal in bus.writes:
+            np.testing.assert_allclose(list(goal.values()), pose)
+
+    def test_follow_leaves_already_enabled_torque_alone(self):
+        pose = virtual_grid()[1, 0, 0]
+        bus = RecordingBus(pose)
+        bus.enabled = True
+        with patch('portrait.hardware.time.sleep'), patch.object(bus, 'enable_torque') as enable:
+            hardware.follow(bus, np.stack([pose, pose + 1]), [False, False], [-1, 0], StringIO())
+        enable.assert_not_called()
+
+    def test_check_bus_reports_intermittent_elbow_without_writes(self):
+        joints = [*hardware.ARM, 'gripper']
+
+        class IntermittentBus:
+            is_connected = False
+            motors = {joint: SimpleNamespace(id=index) for index, joint in enumerate(joints, 1)}
+            elbow_reads = 0
+
+            def connect(self, *, handshake):
+                if handshake:
+                    raise AssertionError('partial bus must be readable')
+                self.is_connected = True
+
+            def disconnect(self, *, disable_torque):
+                if disable_torque:
+                    raise AssertionError('read-only check must preserve torque')
+                self.is_connected = False
+
+            def ping(self, joint):
+                return None if joint == 'elbow_flex' and self.elbow_reads == 2 else 777
+
+            def read(self, register, joint, *, normalize):
+                if register != 'Present_Position' or normalize:
+                    raise AssertionError('check must read raw positions only')
+                if joint == 'elbow_flex':
+                    self.elbow_reads += 1
+                    if self.elbow_reads in (2, 3):
+                        raise ConnectionError('timeout')
+                return 2048
+
+        bus = IntermittentBus()
+        output = StringIO()
+        with patch('portrait.hardware._follower', return_value=SimpleNamespace(bus=bus)), redirect_stdout(output):
+            with self.assertRaisesRegex(ConnectionError, r'Unreliable motor bus response from elbow_flex \(motor ID 3\)'):
+                hardware.check_bus(SimpleNamespace(port='/dev/mock', id='arm'))
+        self.assertIn('elbow_flex (motor ID 3): model 777 4/5, position 3/5', output.getvalue())
+        self.assertIn('gripper (motor ID 6): model 777 5/5, position 5/5', output.getvalue())
+        self.assertFalse(bus.is_connected)
+
+    def test_supported_release_confirms_reachable_arm_motors_with_a_missing_elbow(self):
+        from dataclasses import dataclass
+
+        @dataclass
+        class Calibration:
+            id: int
+            range_min: int = 100
+            range_max: int = 3995
+            homing_offset: int = 50
+
+        names = [*hardware.ARM, 'gripper']
+        saved = {joint: Calibration(index) for index, joint in enumerate(names, 1)}
+
+        class PartialBus:
+            is_connected = False
+            motors = {joint: SimpleNamespace(id=cal.id, model='sts3215') for joint, cal in saved.items()}
+
+            def __init__(self):
+                self.released = []
+
+            def connect(self, *, handshake):
+                if handshake:
+                    raise AssertionError('release must support a partial bus')
+                self.is_connected = True
+
+            def disconnect(self, *, disable_torque):
+                if disable_torque:
+                    raise AssertionError('disconnect must leave the gripper alone')
+                self.is_connected = False
+
+            def ping(self, joint, **kwargs):
+                return None if joint == 'elbow_flex' else 777
+
+            def read(self, register, joint, **kwargs):
+                cal = saved[joint]
+                return {'Min_Position_Limit': cal.range_min, 'Max_Position_Limit': cal.range_max,
+                        'Homing_Offset': cal.homing_offset, 'Torque_Enable': int(joint not in self.released)}[register]
+
+            def disable_torque(self, joint, **kwargs):
+                self.released.append(joint)
+
+        bus = PartialBus()
+        with patch('portrait.hardware._follower', return_value=SimpleNamespace(bus=bus, calibration=saved)):
+            with self.assertRaisesRegex(ConnectionError, 'Could not confirm release on elbow_flex \\(motor ID 3\\)'):
+                hardware.release(SimpleNamespace(supported=True, port='/dev/mock', id='arm'))
+        self.assertEqual(bus.released, ['shoulder_pan', 'shoulder_lift', 'wrist_flex', 'wrist_roll'])
+        self.assertFalse(bus.is_connected)
+
+    def test_run_reports_stale_calibration_and_range_failure_before_motion(self):
+        grid = virtual_grid()
+        with tempfile.TemporaryDirectory() as folder:
+            profile = Path(folder) / 'black.json'
+            profile.write_text(json.dumps({
+                'schema': 1, 'source': 'hand-taught', 'id': 'arm', 'color': 'black',
+                'calibration': 'saved-calibration', 'grid': grid.tolist(),
+            }))
+            args = SimpleNamespace(
+                id='arm', color='black', mode='air', port='/dev/null', count=1, start=0,
+                execute=True, go_start=True,
+            )
+            limits = np.full(5, 180.0)
+            limits[3] = 1.0
+
+            @contextmanager
+            def connect(port, robot_id):
+                yield object(), active_digest, limits
+
+            with (
+                patch('portrait.hardware.profile_path', return_value=profile),
+                patch('portrait.hardware.connection', connect),
+                patch('portrait.hardware.angles') as read_pose,
+                patch('portrait.hardware.follow') as move,
+                redirect_stdout(StringIO()),
+            ):
+                active_digest = 'new-calibration'
+                with self.assertRaisesRegex(ValueError, 'motor calibration differs.*Re-teach'):
+                    hardware.run(args)
+                active_digest = 'saved-calibration'
+                with self.assertRaisesRegex(ValueError, 'at R1C1 hover: wrist_flex'):
+                    hardware.run(args)
+            read_pose.assert_not_called()
+            move.assert_not_called()
+            self.assertFalse((Path(folder) / 'logs').exists())
+
+    def test_dry_run_checks_saved_calibration_without_connecting(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            profile = root / 'black.json'
+            profile.write_text(json.dumps({
+                'schema': 1, 'source': 'hand-taught', 'id': 'arm', 'color': 'black',
+                'calibration': 'old-calibration', 'grid': virtual_grid().tolist(),
+            }))
+            cache = root / 'robots' / 'so_follower'
+            cache.mkdir(parents=True)
+            calibration = {name: {'range_min': 0, 'range_max': 4095} for name in (*hardware.ARM, 'gripper')}
+            (cache / 'arm.json').write_text(json.dumps(calibration))
+            args = SimpleNamespace(id='arm', color='black', mode='air', start=0, count=1, execute=False)
+            with (
+                patch('portrait.hardware.profile_path', return_value=profile),
+                patch.dict(os.environ, {'HF_LEROBOT_CALIBRATION': folder}),
+                patch('portrait.hardware.connection') as connect,
+                redirect_stdout(StringIO()) as output,
+            ):
+                hardware.run(args)
+            connect.assert_not_called()
+            self.assertIn('Offline preflight: The motor calibration differs', output.getvalue())
+
     def test_blocked_nib_cannot_wind_up(self):
         # The page stops shoulder_lift 1 deg past hover; the plan asks for 4 deg. Trim must not keep pushing.
         class PaperBus(RecordingBus):

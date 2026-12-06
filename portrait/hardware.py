@@ -1,6 +1,7 @@
 """Locally taught SO-101 follower path. Hardware imports occur only for USB commands."""
 import hashlib
 import json
+import os
 import signal
 import threading
 import time
@@ -31,12 +32,59 @@ MAX_LEAD=4.0
 # Largest joint shortfall (deg) an ink point may end with once the arm has stopped: the page holding
 # the nib up is ~1 deg here; more than that is a blocked arm and must time out.
 PAPER_SHORTFALL=1.5
+STS3215_MODEL_NUMBER=777
+
+
+def _motor_calibration_state(calibration):
+    if not isinstance(calibration, dict) or set(calibration) != {*ARM, 'gripper'}:
+        raise ValueError('calibrate this follower and reuse the same robot ID')
+    digest = hashlib.sha256(json.dumps(calibration, sort_keys=True).encode()).hexdigest()
+    spans = np.array([calibration[j]['range_max'] - calibration[j]['range_min'] for j in ARM], dtype=float)
+    if not np.isfinite(spans).all() or np.any(spans <= 0):
+        raise ValueError('the saved arm motor ranges are invalid; calibrate the follower again')
+    limits = spans * 180 / 4095
+    return digest, limits
+
+
+def _saved_motor_calibration(robot_id):
+    """Find the follower's calibration file without importing LeRobot or opening USB."""
+    cache = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache')
+    hf_home = Path(os.environ.get('HF_HOME') or cache / 'huggingface').expanduser()
+    lerobot_home = Path(os.environ.get('HF_LEROBOT_HOME') or hf_home / 'lerobot').expanduser()
+    root = Path(os.environ.get('HF_LEROBOT_CALIBRATION') or lerobot_home / 'calibration').expanduser()
+    file = root / 'robots' / 'so_follower' / f'{robot_id}.json'
+    try:
+        return json.loads(file.read_text())
+    except FileNotFoundError:
+        return None
+
+
+def _check_run_calibration(profile, record, digest, limits, q):
+    if record['calibration'] != digest:
+        raise ValueError(
+            f'The motor calibration differs from the one used to teach {profile}. '
+            'Re-teach this colour on the same setup using Teach colour or teach --replace.'
+        )
+    safe_limits = limits - .5
+    beyond = np.abs(q) > safe_limits
+    if np.any(beyond):
+        target, joint = np.argwhere(beyond)[0]
+        point = 'R1C1 hover' if target == 0 else f'joint target {target}'
+        raise ValueError(
+            f'Route exceeds the calibrated range at {point}: {ARM[joint]} needs {q[target, joint]:+.2f}° '
+            f'with a safe range of ±{safe_limits[joint]:.2f}°. Check the taught poses and layout.'
+        )
+
+
+def _follower(port, robot_id):
+    from lerobot.robots.so_follower import SO101Follower,SO101FollowerConfig
+
+    return SO101Follower(SO101FollowerConfig(port=port,id=robot_id,use_degrees=True,cameras={}))
 
 
 @contextmanager
 def connection(port,robot_id):
-    from lerobot.robots.so_follower import SO101Follower,SO101FollowerConfig
-    robot=SO101Follower(SO101FollowerConfig(port=port,id=robot_id,use_degrees=True,cameras={}))
+    robot=_follower(port,robot_id)
     if not set(ARM+['gripper'])==set(robot.calibration):
         raise ValueError('calibrate this follower and reuse the same robot ID')
     bus=robot.bus
@@ -45,31 +93,63 @@ def connection(port,robot_id):
         if not bus.is_calibrated:
             raise ValueError('stored motor calibration does not match the connected arm')
         calibration={j:asdict(c) for j,c in robot.calibration.items()}
-        digest=hashlib.sha256(json.dumps(calibration,sort_keys=True).encode()).hexdigest()
-        limits=np.array([(calibration[j]['range_max']-calibration[j]['range_min'])*180/4095 for j in ARM])
+        digest,limits=_motor_calibration_state(calibration)
         yield bus,digest,limits
     finally:
         if bus.is_connected:
             bus.disconnect(disable_torque=False)
 
 
-def angles(bus):
-    current=bus.sync_read('Present_Position',ARM,num_retry=1)
-    result=np.array([current[j] for j in ARM],float)
-    if not np.isfinite(result).all(): raise RuntimeError('nonfinite motor observation')
-    return result
+def _read_positions(bus, *, normalize=True, allow_individual=False):
+    try:
+        positions = bus.sync_read('Present_Position', ARM, normalize=normalize, num_retry=1)
+        if not all(joint in positions for joint in ARM):
+            raise ConnectionError('group read returned an incomplete motor position sample')
+    except ConnectionError:
+        if not allow_individual:
+            raise
+        # Only use the slower individual reads when the arm is stationary or about to hold.
+        positions = {}
+        for joint in ARM:
+            try:
+                positions[joint] = bus.read('Present_Position', joint, normalize=normalize, num_retry=1)
+            except ConnectionError as single_error:
+                raise ConnectionError(f'Could not read {joint} (motor ID {ARM.index(joint) + 1}). '
+                                      'Check motor power and the bus connections before trying again.') from single_error
+    if not np.isfinite([positions[joint] for joint in ARM]).all():
+        raise RuntimeError('nonfinite motor observation')
+    return {joint: positions[joint] for joint in ARM}
+
+
+def angles(bus, *, allow_individual=False):
+    return np.array(list(_read_positions(bus, allow_individual=allow_individual).values()), dtype=float)
 
 
 def stationary(bus):
-    a=angles(bus)
+    a=angles(bus, allow_individual=True)
     time.sleep(.15)
-    b=angles(bus)
+    b=angles(bus, allow_individual=True)
     if np.max(abs(a-b))>.6: raise ValueError('support the arm and hold the pose still')
     return b
 
 
 def torque(bus):
     return [bus.read('Torque_Enable',j,normalize=False) for j in ARM]
+
+
+def _enable_arm_torque(bus):
+    bus.enable_torque(ARM, num_retry=1)
+    unconfirmed = []
+    for joint in ARM:
+        try:
+            enabled = bus.read('Torque_Enable', joint, normalize=False, num_retry=1) == 1
+        except (ConnectionError, RuntimeError):
+            enabled = False
+        if not enabled:
+            unconfirmed.append(f'{joint} (motor ID {ARM.index(joint) + 1})')
+    if unconfirmed:
+        raise ConnectionError(f'Could not confirm arm torque on {", ".join(unconfirmed)}. '
+                              'Check motor power and run check-bus before retrying.')
 
 
 def profile_path(args):
@@ -291,7 +371,7 @@ def hold(bus):
     main=threading.current_thread() is threading.main_thread()
     previous=signal.signal(signal.SIGINT,lambda *_a:deferred.append(True)) if main else None
     try:
-        measured=bus.sync_read('Present_Position',ARM,normalize=False,num_retry=1)
+        measured=_read_positions(bus, normalize=False, allow_individual=True)
         bus.sync_write('Goal_Position',measured,normalize=False)
     finally:
         if main:
@@ -307,16 +387,17 @@ def hold(bus):
 def _slew_to_start(bus, target_q, rate=30.):
     if any(bus.read('Operating_Mode', j, normalize=False) != 0 for j in ARM):
         raise ValueError('configure the follower motors for position control')
+    input('Make sure the pen is lifted clear above the sheet, then press Enter to move gently to R1C1 hover: ')
     states = torque(bus)
     if len(set(states)) != 1:
         raise ValueError('unexpected mix of enabled and disabled arm joints')
-    input('Make sure the pen is lifted clear above the sheet, then press Enter to move gently to R1C1 hover: ')
     start_q = stationary(bus)
     hold(bus)
-    bus.enable_torque(ARM)
     max_delta = float(np.max(abs(target_q - start_q)))
     n_steps = max(1, int(np.ceil(max_delta / 0.8)))
     try:
+        if not all(states):
+            _enable_arm_torque(bus)
         for step in range(1, n_steps + 1):
             alpha = step / n_steps
             goal = start_q + alpha * (target_q - start_q)
@@ -336,9 +417,18 @@ def _slew_to_start(bus, target_q, rate=30.):
         off = float(np.max(abs(angles(bus) - target_q)))
         if off > 3.0:
             raise RuntimeError(f'slew ended {off:.1f} deg from R1C1 hover; support the arm and re-teach or retry')
-    except BaseException:
-        hold(bus)
+    except BaseException as exc:
+        _hold_after_failure(bus, exc)
         raise
+
+
+def _hold_after_failure(bus, original_error):
+    try:
+        hold(bus)
+    except (OSError, RuntimeError) as exc:
+        reason = str(original_error).rstrip('.') or type(original_error).__name__
+        raise ConnectionError(f'{reason}. Could not verify a hold: {exc} '
+                              'Support the arm and switch off motor power.') from original_error
 
 
 def settled(bus,attempts=12):
@@ -370,7 +460,8 @@ def follow(bus,q,marks,ids,log,rate=30.):
     trim = np.zeros(len(ARM), dtype=float)
     prev_goal = current.copy()
     try:
-        bus.enable_torque(ARM)
+        if not all(states):
+            _enable_arm_torque(bus)
         for i,target in enumerate(q):
             deadline=time.monotonic()+3.
             prev_q = None
@@ -425,7 +516,10 @@ def follow(bus,q,marks,ids,log,rate=30.):
                         and not saturated.any() and np.allclose(goal, target + trim)):
                     break
                 iters += 1
-    finally:
+    except BaseException as exc:
+        _hold_after_failure(bus, exc)
+        raise
+    else:
         hold(bus)
 
 
@@ -483,12 +577,20 @@ def run(args):
     q,_,marks,ids=trajectory(batch,np.array(record['grid']),air=args.mode=='air',tip=tip,size_mm=paper_mm,z_offset_mm=z_offset_mm)
     print(f'{len(batch)} strokes, {len(q)} joint targets (mount={record_mount}, paper_mm={resolve_size(paper_mm).round(1).tolist()}). From R1C1 hover back to R1C1 hover.')
     print('Starting arm angles in degrees:', dict(zip(ARM, q[0].round(2).tolist())))
-    if not args.execute:return
+    if not args.execute:
+        try:
+            calibration = _saved_motor_calibration(args.id)
+            if calibration is not None:
+                digest, limits = _motor_calibration_state(calibration)
+                _check_run_calibration(path, record, digest, limits, q)
+                print('Offline preflight: saved motor calibration and route limits pass.')
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f'Offline preflight: {exc}')
+        return
     if not args.port:raise ValueError('provide --port to execute')
     with connection(args.port,args.id) as (bus,digest,limits):
-        if record['calibration']!=digest or np.any(abs(q)>limits-.5):
-            raise ValueError('motor calibration changed or route exceeds this arm’s calibrated range')
-        if getattr(args, 'go_start', False) and np.max(abs(angles(bus) - q[0])) > 3.0:
+        _check_run_calibration(path, record, digest, limits, q)
+        if getattr(args, 'go_start', False) and np.max(abs(angles(bus, allow_individual=True) - q[0])) > 3.0:
             _slew_to_start(bus, q[0])
         folder=job_dir/'logs';folder.mkdir(exist_ok=True)
         logfile=folder/f'{time.time_ns()}-{args.color}-{args.mode}-{args.start}.jsonl'
@@ -507,11 +609,93 @@ def run(args):
             log.write('{"completed":true}\n')
 
 
+def check_bus(args):
+    """Sample each SO-101 motor without changing its torque, position or configuration."""
+    bus = _follower(args.port, args.id).bus
+    joints = [*ARM, 'gripper']
+    rounds = 5
+    models = {joint: [] for joint in joints}
+    position_reads = dict.fromkeys(joints, 0)
+    try:
+        # Skip the all-or-nothing handshake so every motor gets a result.
+        bus.connect(handshake=False)
+        for _ in range(rounds):
+            for joint in joints:
+                models[joint].append(bus.ping(joint))
+                try:
+                    bus.read('Present_Position', joint, normalize=False)
+                except (ConnectionError, RuntimeError):
+                    continue
+                position_reads[joint] += 1
+    finally:
+        if bus.is_connected:
+            bus.disconnect(disable_torque=False)
+
+    failed = []
+    for joint in joints:
+        name = f'{joint} (motor ID {bus.motors[joint].id})'
+        model_matches = models[joint].count(STS3215_MODEL_NUMBER)
+        unexpected = sorted({model for model in models[joint] if model not in (None, STS3215_MODEL_NUMBER)})
+        model_note = f'; unexpected models {unexpected}' if unexpected else ''
+        print(f'{name}: model {STS3215_MODEL_NUMBER} {model_matches}/{rounds}, '
+              f'position {position_reads[joint]}/{rounds}{model_note}', flush=True)
+        if model_matches != rounds or position_reads[joint] != rounds:
+            failed.append(name)
+    if failed:
+        raise ConnectionError(f'Unreliable motor bus response from {", ".join(failed)}. '
+                              'Support the arm, switch off motor power, and check the motor cables and power connection.')
+    print('All six motors answered every read. This check applies no motion or torque changes.')
+
+
 def release(args):
-    with connection(args.port,args.id) as (bus,_,__):
-        if not args.supported: raise ValueError('physically support the arm first; then pass --supported')
-        bus.disable_torque(ARM)
-        print('Five arm joints released. The gripper setting is untouched.')
+    if not args.supported:
+        raise ValueError('physically support the arm first; then pass --supported')
+    robot = _follower(args.port, args.id)
+    calibration = robot.calibration
+    _motor_calibration_state({joint: asdict(cal) for joint, cal in calibration.items()})
+    bus = robot.bus
+    verified, unavailable, released = [], [], []
+    try:
+        # A missing motor prevents movement, but supported torque release can verify each
+        # responding joint individually. The gripper is never written by this command.
+        bus.connect(handshake=False)
+        for joint in ARM:
+            saved = calibration[joint]
+            motor = bus.motors[joint]
+            name = f'{joint} (motor ID {motor.id})'
+            model = bus.ping(joint, num_retry=1)
+            if model is None:
+                unavailable.append(name)
+                continue
+            if motor.model != 'sts3215' or model != STS3215_MODEL_NUMBER or motor.id != saved.id:
+                raise ValueError(f'{name} does not match the saved SO-101 configuration. Check the robot ID and USB port.')
+            try:
+                actual = tuple(bus.read(register, joint, normalize=False, num_retry=1) for register in
+                               ('Min_Position_Limit', 'Max_Position_Limit', 'Homing_Offset'))
+            except ConnectionError:
+                unavailable.append(name)
+                continue
+            if actual != (saved.range_min, saved.range_max, saved.homing_offset):
+                raise ValueError(f'{name} calibration does not match the selected follower. Check the robot ID and USB port.')
+            verified.append((joint, name))
+        for joint, name in verified:
+            try:
+                bus.disable_torque(joint, num_retry=1)
+                off = bus.read('Torque_Enable', joint, normalize=False, num_retry=1) == 0
+            except (ConnectionError, RuntimeError):
+                off = False
+            if off:
+                released.append(name)
+            else:
+                unavailable.append(name)
+    finally:
+        if bus.is_connected:
+            bus.disconnect(disable_torque=False)
+    if unavailable:
+        confirmed = ', '.join(released) if released else 'none'
+        raise ConnectionError(f'Torque off confirmed for {confirmed}. Could not confirm release on '
+                              f'{", ".join(unavailable)}. Keep the arm supported and switch off motor power.')
+    print('Five arm joints released. The gripper setting is untouched.')
 
 
 def grip(args):

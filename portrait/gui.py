@@ -3,7 +3,7 @@
 Every action runs the same `python -m portrait ...` command a terminal would, as a child process in
 the launch directory, so the CLI keeps all its safety checks (calibration digest, start pose, lead
 cap, hold on exit). Stop sends Ctrl-C, which makes the controller hold the measured pose.
-Interactive steps such as teach read their prompts from the console; press "Enter" to answer.
+Interactive steps such as teach print prompts in Activity. Use Answer prompt to continue.
 """
 import glob
 import json
@@ -121,13 +121,13 @@ def convert_command(image, out, style='sketch', max_black=None, paper_mm=None, *
                     pixel_grid=None, pixel_mode=None, pixel_minutes=None, quality='high'):
     cmd = base_command() + ['convert', str(image), '--out', str(out), '--style', style,
                             '--preview', str(Path(out).with_name('preview.png'))]
-    if quality != 'high' and style != 'vectorpd':
+    if quality == 'claude' or (quality != 'high' and style != 'vectorpd'):
         cmd += ['--quality', quality]
     if max_black:
         cmd += ['--max-black', str(int(max_black))]
     if paper_mm:
         cmd += ['--paper-size', str(float(paper_mm[0])), str(float(paper_mm[1]))]
-    if style == 'pixel':
+    if style == 'pixel' and quality != 'claude':
         for flag, value in (('--pixel-grid', pixel_grid), ('--pixel-mode', pixel_mode), ('--pixel-minutes', pixel_minutes)):
             if value:
                 cmd += [flag, str(value)]
@@ -172,9 +172,10 @@ class App:
         self.output = queue.Queue()
         downloads = Path.home() / 'Downloads'
         self._pic_dir = str(downloads if downloads.is_dir() else Path.cwd())
-        root.title('Claude paints Jensen')
-        root.geometry('1180x900')
-        root.minsize(900, 600)
+        root.title('SO-Paints')
+        root.geometry('1150x790')
+        root.minsize(880, 620)
+        self.configure_theme()
 
         self.v = {name: tk.StringVar(value=value) for name, value in (
             ('id', (robot_ids() or [''])[0]), ('port', (serial_ports() or [''])[0]), ('color', 'black'),
@@ -182,151 +183,238 @@ class App:
             ('mount', 'gripper'), ('pen_extension', ''), ('style', 'cartoon'), ('max_black', ''),
             ('pixel_grid', ''), ('pixel_mode', 'portrait'), ('pixel_minutes', ''), ('quality', 'high'),
             ('size_pct', '100'), ('dx', '0'), ('dy', '0'))}
-        self.b = {name: tk.BooleanVar(value=False) for name in ('resume', 'go_start', 'execute', 'quick', 'sim_after')}
+        self.b = {name: tk.BooleanVar(value=False) for name in
+                  ('resume', 'go_start', 'execute', 'quick', 'sim_after', 'batch_overlay')}
+        self.actions = []
 
-        side = ttk.Frame(root, padding=10)
-        side.pack(side='left', fill='y')
-        main = ttk.Frame(root, padding=(0, 10, 10, 10))
-        main.pack(side='left', fill='both', expand=True)
+        header = ttk.Frame(root, style='Header.TFrame', padding=(20, 12))
+        header.pack(fill='x')
+        ttk.Label(header, text='SO-Paints', style='Brand.TLabel').pack(side='left')
+        ttk.Label(header, text='Drawing studio for the LeRobot SO-101',
+                  style='Header.TLabel').pack(side='left', padx=(14, 0))
+        self.stop_button = ttk.Button(header, text='Stop', command=self.stop, style='Stop.TButton', state='disabled')
+        self.stop_button.pack(side='right')
+        self.enter_button = ttk.Button(header, text='Answer prompt ↵', command=self.send_enter, state='disabled')
+        self.enter_button.pack(side='right', padx=(0, 8))
 
-        def row(label, widget):
-            frame = ttk.Frame(side)
-            frame.pack(fill='x', pady=2)
-            ttk.Label(frame, text=label, width=11).pack(side='left')
-            widget(frame).pack(side='left', fill='x', expand=True)
+        footer = ttk.Frame(root, padding=(18, 4, 18, 8))
+        footer.pack(side='bottom', fill='x')
+        self.status = ttk.Label(footer, text='Ready', style='Muted.TLabel', wraplength=825)
+        self.status.pack(side='left')
 
-        def rescanning(var, source):
-            def make(frame):
-                box = ttk.Combobox(frame, textvariable=self.v[var], values=source(), width=18)
+        workspace = ttk.Frame(root, padding=(14, 12))
+        workspace.pack(fill='both', expand=True)
+        controls = ttk.Notebook(workspace, width=312)
+        controls.pack(side='left', fill='y', padx=(0, 12))
+        artwork, arm, batch = (ttk.Frame(controls, style='Panel.TFrame', padding=12) for _ in range(3))
+        for tab, label in ((artwork, 'Artwork'), (arm, 'Arm setup'), (batch, 'Drawing')):
+            controls.add(tab, text=label)
+
+        def field(panel, label, key, *, values=None, source=None, bounds=None):
+            row = ttk.Frame(panel, style='Panel.TFrame')
+            row.pack(fill='x', pady=2)
+            label_widget = ttk.Label(row, text=label, style='Panel.TLabel', width=13)
+            label_widget.pack(side='left')
+            options = dict(textvariable=self.v[key], width=15)
+            if source:
+                box = ttk.Combobox(row, values=source(), **options)
                 box.configure(postcommand=lambda: box.configure(values=source()))
-                return box
-            return make
+            elif values:
+                box = ttk.Combobox(row, values=values, state='readonly', **options)
+            elif bounds:
+                lower, upper, step = bounds
+                box = ttk.Spinbox(row, from_=lower, to=upper, increment=step, **options)
+            else:
+                box = ttk.Entry(row, **options)
+            box.pack(side='right', fill='x', expand=True)
+            label_widget.bind('<Button-1>', lambda _event: box.focus_set())
+            return box
 
-        def pixel_field(widget):
-            def make(frame):
-                box = widget(frame)
+        def note(panel, text):
+            ttk.Label(panel, text=text, style='PanelMuted.TLabel', wraplength=270).pack(anchor='w', pady=(5, 8))
 
-                def update(*_args):
-                    box.state(['!disabled' if self.v['style'].get() == 'pixel' else 'disabled'])
+        def heading(panel, text):
+            ttk.Label(panel, text=text, style='PanelHeading.TLabel').pack(anchor='w', pady=(6, 3))
 
-                self.v['style'].trace_add('write', update)
-                update()
-                return box
-            return make
-
-        row('Robot ID', rescanning('id', robot_ids))
-        row('Port', rescanning('port', serial_ports))
-        row('Colour', lambda f: ttk.Combobox(f, textvariable=self.v['color'], values=COLORS, state='readonly', width=18))
-        strokes_row = ttk.Frame(side)
-        strokes_row.pack(fill='x', pady=2)
-        ttk.Label(strokes_row, text='Strokes', width=11).pack(side='left')
-        ttk.Entry(strokes_row, textvariable=self.v['strokes'], width=14).pack(side='left', fill='x', expand=True)
-        ttk.Button(strokes_row, text='…', width=3, command=self.pick_strokes).pack(side='left')
-        ttk.Label(side, text='empty = original Jensen strokes', foreground='#777').pack(anchor='w')
-        jobs_bar = ttk.Frame(side)
-        jobs_bar.pack(fill='x', pady=2)
-        job_buttons = []
-        for text, command in (('Save job…', self.save_job), ('Open job…', self.open_job), ('Close job', self.clear_job)):
-            button = ttk.Button(jobs_bar, text=text, command=command)
-            button.pack(side='left', fill='x', expand=True)
-            job_buttons.append(button)
-        self.job_caption = tk.StringVar()
-        ttk.Label(side, textvariable=self.job_caption, wraplength=240).pack(anchor='w')
-        ttk.Separator(side).pack(fill='x', pady=4)
-        row('Pic style', lambda f: ttk.Combobox(f, textvariable=self.v['style'], values=STYLES, state='readonly', width=18))
-        row('Quality', lambda f: ttk.Combobox(f, textvariable=self.v['quality'], values=QUALITIES, state='readonly', width=18))
-        row('Pixel mode', pixel_field(lambda f: ttk.Combobox(f, textvariable=self.v['pixel_mode'],
-                                                            values=PIXEL_MODES, state='readonly', width=18)))
-        row('Pixel grid', pixel_field(lambda f: ttk.Spinbox(f, textvariable=self.v['pixel_grid'],
-                                                           from_=MIN_GRID, to=MAX_GRID, width=18)))
-        row('Minutes', pixel_field(lambda f: ttk.Spinbox(f, textvariable=self.v['pixel_minutes'],
-                                                        from_=1, to=90, width=18)))
-        row('Max lines', lambda f: ttk.Spinbox(f, textvariable=self.v['max_black'], from_=20, to=2000, increment=20, width=18))
-        ttk.Checkbutton(side, text='Simulate after converting', variable=self.b['sim_after']).pack(anchor='w')
-        upload = ttk.Button(side, text='Upload picture → strokes…', command=self.upload_picture)
-        upload.pack(fill='x', pady=(4, 0))
-        pic_tools = ttk.Frame(side)
-        pic_tools.pack(fill='x', pady=(2, 0))
-        ttk.Button(pic_tools, text='Copy Gemini prompt', command=self.copy_gemini_prompt).pack(side='left', fill='x', expand=True)
-        ttk.Button(pic_tools, text='Remote URL…', command=self.configure_remote).pack(side='left', fill='x', expand=True, padx=(4, 0))
-
-        size_row = ttk.Frame(side)
-        size_row.pack(fill='x', pady=2)
-        ttk.Label(size_row, text='Size %', width=11).pack(side='left')
-        ttk.Spinbox(size_row, textvariable=self.v['size_pct'], from_=10, to=100, increment=5, width=5).pack(side='left')
-        ttk.Label(size_row, text=' X').pack(side='left')
-        ttk.Spinbox(size_row, textvariable=self.v['dx'], from_=-100, to=100, increment=5, width=5).pack(side='left')
-        ttk.Label(size_row, text=' Y').pack(side='left')
-        ttk.Spinbox(size_row, textvariable=self.v['dy'], from_=-100, to=100, increment=5, width=5).pack(side='left')
-        ttk.Label(side, text='size of the largest fit; X/Y mm from centre (+ = right/down)', foreground='#777').pack(anchor='w')
-
-        ttk.Separator(side).pack(fill='x', pady=4)
-        row('Mode', lambda f: ttk.Combobox(f, textvariable=self.v['mode'], values=MODES, state='readonly', width=18))
-        row('Start', lambda f: ttk.Spinbox(f, textvariable=self.v['start'], from_=0, to=10000, width=18))
-        row('Count', lambda f: ttk.Spinbox(f, textvariable=self.v['count'], from_=1, to=10000, width=18))
-        row('Z offset mm', lambda f: ttk.Spinbox(f, textvariable=self.v['z_offset'], from_=-5, to=5, increment=0.25, width=18))
-        for key, text in (('resume', 'Resume after last finished stroke'), ('go_start', 'Slew gently to R1C1 hover first'),
-                          ('execute', 'Move the arm (--execute)')):
-            ttk.Checkbutton(side, text=text, variable=self.b[key]).pack(anchor='w')
-
-        buttons = ttk.Frame(side)
-        buttons.pack(fill='x', pady=4)
-        self.actions = [upload, *job_buttons]
-        for text, command in (('▶ Draw whole picture (this colour)…', self.draw_all), ('Run batch', self.run_batch),
-                              ('Simulate', self.simulate),
-                              ('Refresh progress', self.refresh), ('Grip pen', self.grip),
-                              ('Teach paper (4 corners)…', self.teach_corners),
-                              ('Teach colour (9 points)…', self.teach), ('Release arm…', self.release)):
-            button = ttk.Button(buttons, text=text, command=command)
-            button.pack(fill='x', pady=1)
+        def action(panel, text, command, style='TButton'):
+            button = ttk.Button(panel, text=text, command=command, style=style)
+            button.pack(fill='x', pady=2)
             self.actions.append(button)
-        ttk.Checkbutton(side, text='Quick 4-corner teach', variable=self.b['quick']).pack(anchor='w')
-        row('Mount', lambda f: ttk.Combobox(f, textvariable=self.v['mount'], values=MOUNTS, state='readonly', width=18))
-        row('Pen out mm', lambda f: ttk.Spinbox(f, textvariable=self.v['pen_extension'], from_=5, to=120, increment=1, width=18))
-        ttk.Label(side, text='mount & pen-out apply to teach and simulate', foreground='#777').pack(anchor='w')
 
-        control = ttk.Frame(side)
-        control.pack(fill='x', pady=4, before=strokes_row)
-        self.stop_button = ttk.Button(control, text='■ Stop (hold)', command=self.stop, state='disabled')
-        self.stop_button.pack(side='left', fill='x', expand=True, pady=1)
-        self.enter_button = ttk.Button(control, text='⏎ Enter', command=self.send_enter, state='disabled')
-        self.enter_button.pack(side='left', fill='x', expand=True, pady=1, padx=(4, 0))
-        self.status = ttk.Label(side, text='Idle', foreground='#555', wraplength=230)
-        self.status.pack(anchor='w', pady=4)
+        def option(panel, key, label):
+            ttk.Checkbutton(panel, text=label, variable=self.b[key], style='Panel.TCheckbutton').pack(anchor='w')
 
-        top = ttk.Frame(main)
-        top.pack(fill='both', expand=True)
-        self.canvas = tk.Canvas(top, background='#fbfaf7', highlightthickness=1, highlightbackground='#ccc')
-        self.canvas.pack(side='left', fill='both', expand=True)
-        self.progress = tk.Text(top, width=46, height=12, wrap='word', font=('TkFixedFont', 9))
-        self.progress.pack(side='left', fill='y', padx=(8, 0))
+        heading(artwork, 'Convert a picture')
+        style_box = field(artwork, 'Style', 'style', values=STYLES)
+        field(artwork, 'Quality', 'quality', values=QUALITIES)
+        max_lines = field(artwork, 'Max lines', 'max_black', bounds=(20, 2000, 20))
+        pixel_box = ttk.Frame(artwork, style='Panel.TFrame')
+        field(pixel_box, 'Pixel mode', 'pixel_mode', values=PIXEL_MODES)
+        field(pixel_box, 'Pixel grid', 'pixel_grid', bounds=(MIN_GRID, MAX_GRID, 1))
+        field(pixel_box, 'Target min', 'pixel_minutes', bounds=(1, 90, 1))
 
-        # Animated stroke preview: plays the selected colour in drawing order at the arm's pace.
+        def update_conversion(*_args):
+            claude = self.v['quality'].get() == 'claude'
+            style_box.state(['disabled' if claude else '!disabled'])
+            max_lines.state(['disabled' if claude else '!disabled'])
+            if not claude and self.v['style'].get() == 'pixel':
+                pixel_box.pack(fill='x', before=conversion_options)
+            else:
+                pixel_box.pack_forget()
+
+        conversion_options = ttk.Frame(artwork, style='Panel.TFrame')
+        conversion_options.pack(fill='x')
+        option(conversion_options, 'sim_after', 'Simulate after conversion')
+        action(artwork, 'Choose image and convert…', self.upload_picture, 'Primary.TButton')
+        tools_row = ttk.Frame(artwork, style='Panel.TFrame')
+        tools_row.pack(fill='x', pady=(2, 8))
+        ttk.Button(tools_row, text='Copy Gemini prompt', command=self.copy_gemini_prompt).pack(side='left', expand=True, fill='x')
+        ttk.Button(tools_row, text='Remote URL…', command=self.configure_remote).pack(side='left', expand=True, fill='x', padx=(4, 0))
+        self.v['style'].trace_add('write', update_conversion)
+        self.v['quality'].trace_add('write', update_conversion)
+        update_conversion()
+
+        heading(artwork, 'Artwork and layout')
+        action(artwork, 'Open stroke file…', self.pick_strokes)
+        action(artwork, 'Load bundled example', self.load_example)
+        layout = ttk.Frame(artwork, style='Panel.TFrame')
+        layout.pack(fill='x', pady=3)
+        for name, label, minimum, maximum in (('size_pct', 'Size %', 10, 100),
+                                              ('dx', 'X mm', -100, 100), ('dy', 'Y mm', -100, 100)):
+            cell = ttk.Frame(layout, style='Panel.TFrame')
+            cell.pack(side='left', fill='x', expand=True, padx=(0, 4))
+            ttk.Label(cell, text=label, style='Panel.TLabel').pack(anchor='w')
+            ttk.Spinbox(cell, textvariable=self.v[name], from_=minimum, to=maximum, increment=5,
+                        width=5).pack(fill='x')
+        action(artwork, 'Simulate in MuJoCo', self.simulate)
+        self.job_caption = tk.StringVar()
+        ttk.Label(artwork, textvariable=self.job_caption, style='PanelMuted.TLabel',
+                  wraplength=270).pack(anchor='w', pady=(4, 0))
+
+        heading(arm, 'Connect your follower')
+        field(arm, 'Robot ID', 'id', source=robot_ids)
+        field(arm, 'Serial port', 'port', source=serial_ports)
+        action(arm, 'Check motor bus', self.check_bus)
+        heading(arm, 'Mount and paper')
+        field(arm, 'Mount', 'mount', values=MOUNTS)
+        field(arm, 'Pen out (mm)', 'pen_extension', bounds=(5, 120, 1))
+        field(arm, 'Ink colour', 'color', values=COLORS)
+        action(arm, 'Grip pen…', self.grip)
+        action(arm, 'Release arm…', self.release)
+        action(arm, 'Teach paper (4 corners)…', self.teach_corners)
+        action(arm, 'Teach colour…', self.teach)
+        option(arm, 'quick', 'Use quick teaching for this colour')
+        note(arm, 'Use the same robot ID you calibrated in LeRobot. Teach a profile for each pen and mount.')
+
+        heading(batch, 'Plan a batch')
+        field(batch, 'Ink colour', 'color', values=COLORS)
+        field(batch, 'Mode', 'mode', values=MODES)
+        field(batch, 'Start index', 'start', bounds=(0, 10000, 1))
+        field(batch, 'Stroke count', 'count', bounds=(1, 10000, 1))
+        field(batch, 'Z offset (mm)', 'z_offset', bounds=(-5, 5, 0.25))
+        option(batch, 'resume', 'Resume at the first unfinished stroke')
+        option(batch, 'go_start', 'Move gently to the start hover')
+        option(batch, 'execute', 'Enable physical motion')
+        note(batch, 'Use Air mode to rehearse above the sheet. With motion off, Run batch checks the route offline.')
+        action(batch, 'Run batch…', self.run_batch, 'Primary.TButton')
+        action(batch, 'Draw remaining batch…', self.draw_all)
+        heading(batch, 'Drawing jobs')
+        action(batch, 'Save job…', self.save_job)
+        action(batch, 'Open job…', self.open_job)
+        action(batch, 'Close job', self.clear_job)
+
+        main = ttk.Frame(workspace)
+        main.pack(side='left', fill='both', expand=True)
+        preview_header = ttk.Frame(main)
+        preview_header.pack(fill='x', pady=(0, 6))
+        self.artwork_caption = tk.StringVar()
+        ttk.Label(preview_header, textvariable=self.artwork_caption, style='Section.TLabel').pack(side='left')
+        ttk.Checkbutton(preview_header, text='Show batch overlay', variable=self.b['batch_overlay']).pack(side='right')
+
+        self.canvas = tk.Canvas(main, background='#e9edf2', highlightthickness=0)
+        self.canvas.pack(fill='both', expand=True)
+
         play_bar = ttk.Frame(main)
         play_bar.pack(fill='x', pady=(6, 0))
-        self.play_button = ttk.Button(play_bar, text='▶ Play strokes', command=self.play_toggle)
+        self.play_button = ttk.Button(play_bar, text='Play strokes', command=self.play_toggle)
         self.play_button.pack(side='left')
-        ttk.Button(play_bar, text='⏮ Reset', command=self.play_reset).pack(side='left', padx=(4, 0))
+        ttk.Button(play_bar, text='Reset', command=self.play_reset).pack(side='left', padx=(4, 0))
         ttk.Label(play_bar, text='Speed').pack(side='left', padx=(12, 4))
         self.play_speed = tk.StringVar(value='20×')
         ttk.Combobox(play_bar, textvariable=self.play_speed, values=PLAY_SPEEDS, state='readonly',
-                     width=6).pack(side='left')
-        self.play_text = tk.StringVar(value='Play shows the selected colour stroke by stroke, in drawing order.')
-        ttk.Label(play_bar, textvariable=self.play_text, foreground='#555').pack(side='left', padx=(12, 0))
+                     width=5).pack(side='left')
+        self.play_text = tk.StringVar(value='Playback shows the selected ink colour.')
+        ttk.Label(main, textvariable=self.play_text, style='Muted.TLabel').pack(anchor='w', pady=(4, 8))
         self.play = None
+        self.play_timer = None
         self.canvas_map = None
-        self.console = tk.Text(main, height=13, wrap='word', background='#111', foreground='#ddd',
-                               insertbackground='#ddd', font=('TkFixedFont', 9))
-        self.console.pack(fill='x', pady=(8, 0))
+
+        self.log_tabs = ttk.Notebook(main)
+        self.log_tabs.pack(fill='x')
+        activity_tab, progress_tab = (ttk.Frame(self.log_tabs) for _ in range(2))
+        self.log_tabs.add(activity_tab, text='Activity')
+        self.log_tabs.add(progress_tab, text='Progress')
+        self.console = self.text_panel(activity_tab, background='#16253a', foreground='#eef3fa')
+        self.console.insert('end', 'Choose an image or try the bundled example. Preview and simulation work without a robot.\n')
+        self.progress = self.text_panel(progress_tab, background='#ffffff', foreground='#17263b')
 
         self.canvas.bind('<Configure>', lambda _e: self.draw_preview())
+        self.refresh_id = None
         for name in ('id', 'color', 'strokes', 'start', 'count', 'mode', 'size_pct', 'dx', 'dy'):
-            self.v[name].trace_add('write', lambda *_a: root.after_idle(self.refresh))
-        self.b['resume'].trace_add('write', lambda *_a: root.after_idle(self.draw_preview))
+            self.v[name].trace_add('write', self.queue_refresh)
+        for name in ('resume', 'batch_overlay'):
+            self.b[name].trace_add('write', self.queue_refresh)
         root.protocol('WM_DELETE_WINDOW', self.close)
         self.state = None
         self.refresh()
         root.after(80, self.pump)
+
+    def configure_theme(self):
+        from tkinter import font
+
+        family = font.nametofont('TkDefaultFont', root=self.root).actual('family')
+        self.fonts = [font.Font(root=self.root, name=name, family=family, size=size, weight='bold')
+                      for name, size in (('SOPaintsBrand', 19), ('SOPaintsHeading', 11))]
+
+        style = self.ttk.Style(self.root)
+        style.theme_use('clam')
+        ground, panel, ink, muted = '#f0f3f7', '#ffffff', '#17263b', '#465970'
+        self.root.configure(background=ground)
+        style.configure('.', background=ground, foreground=ink, focuscolor='#005d66')
+        style.configure('Header.TFrame', background='#16253a')
+        style.configure('Header.TLabel', background='#16253a', foreground='#dce7f3')
+        style.configure('Brand.TLabel', background='#16253a', foreground='#ffffff', font='SOPaintsBrand')
+        style.configure('Muted.TLabel', foreground=muted)
+        style.configure('Panel.TFrame', background=panel)
+        style.configure('Panel.TLabel', background=panel)
+        style.configure('PanelMuted.TLabel', background=panel, foreground=muted)
+        style.configure('PanelHeading.TLabel', background=panel, font='SOPaintsHeading')
+        style.configure('Section.TLabel', font='SOPaintsHeading')
+        style.configure('Panel.TCheckbutton', background=panel)
+        style.map('Panel.TCheckbutton', background=[('active', panel)])
+        style.configure('TButton', padding=(8, 4))
+        style.configure('TNotebook.Tab', padding=(10, 5))
+        style.map('TNotebook.Tab', background=[('selected', panel)])
+        for name, background, active, disabled in (
+            ('Primary.TButton', '#006b62', '#00534c', '#546f70'),
+            ('Stop.TButton', '#a22835', '#851e29', '#465970'),
+        ):
+            style.configure(name, background=background, foreground='#ffffff')
+            style.map(name, background=[('disabled', disabled), ('active', active), ('pressed', active)],
+                      foreground=[('disabled', '#ffffff')])
+
+    def text_panel(self, parent, **colours):
+        text = self.tk.Text(parent, height=6, wrap='word', relief='flat', padx=9, pady=6,
+                            font='TkFixedFont', **colours)
+        scroll = self.ttk.Scrollbar(parent, orient='vertical', command=text.yview)
+        text.configure(yscrollcommand=scroll.set)
+        scroll.pack(side='right', fill='y')
+        text.pack(side='left', fill='both', expand=True)
+        return text
+
+    def queue_refresh(self, *_args):
+        if self.refresh_id is None:
+            self.refresh_id = self.root.after_idle(self.refresh)
 
     # ----------------------------------------------------------------- data
     def settings(self):
@@ -341,6 +429,9 @@ class App:
     def refresh(self):
         from .progress import describe, status
 
+        if self.refresh_id is not None:
+            self.root.after_cancel(self.refresh_id)
+            self.refresh_id = None
         s = self.settings()
         lines, self.state = [], None
         job = s.get('job_data')
@@ -348,6 +439,14 @@ class App:
         if job:
             caption = f'Job: {s["job"]} · {job.paper_mm[0]:g} × {job.paper_mm[1]:g} mm · {job.scale:.0%} scale'
         self.job_caption.set(caption)
+        if job:
+            title = s['job']
+        elif s['strokes']:
+            path = Path(s['strokes'])
+            title = path.parent.name if path.name == 'strokes.json' else path.stem
+        else:
+            title = 'Bundled portrait'
+        self.artwork_caption.set(title if len(title) <= 40 else title[:39] + '…')
         robot_dir = Path('local') / s['id'] if s['id'] else None
         for color in COLORS:
             try:
@@ -359,11 +458,12 @@ class App:
                 self.state = state
             lines.append(describe(state))
         self.progress.delete('1.0', 'end')
-        self.progress.insert('end', '\n'.join(lines) if s['id'] else 'Pick a robot ID to read its logs.')
+        if not s['id']:
+            lines.append('\nSet a robot ID in Arm setup to track physical drawing progress.')
+        self.progress.insert('end', '\n'.join(lines))
         self.draw_preview()
 
-    def batch_range(self):
-        s = self.settings()
+    def batch_range(self, s):
         try:
             count = int(s['count'])
             if s['resume']:
@@ -389,6 +489,9 @@ class App:
         c = self.canvas
         c.delete('all')
         w, h = max(c.winfo_width(), 50), max(c.winfo_height(), 50)
+        self.canvas_map = None
+        if self.play is not None:
+            self.play_stop()
         s = self.settings()
         paper = self.paper_mm()
         try:
@@ -399,16 +502,16 @@ class App:
             c.create_text(w / 2, h / 2, text=f'Cannot place strokes: {exc}', fill='#a33', width=w - 40)
             return
         pw, ph = paper if paper else (136.0, 108.0)
-        pad = 20
+        pad = 24 if min(w, h) > 100 else 16
         scale = min((w - 2 * pad) / pw, (h - 2 * pad) / ph)
         ox, oy = (w - pw * scale) / 2, (h - ph * scale) / 2
-        # Redrawing clears the canvas, so an animation in progress starts again from its beginning.
         self.canvas_map = (ox, oy, scale, pw, ph, s['color'], paths)
-        if self.play is not None:
-            self.play_stop(keep_text=True)
-        c.create_rectangle(ox, oy, ox + pw * scale, oy + ph * scale, outline='#ddd')
+        c.create_rectangle(ox + 3, oy + 4, ox + pw * scale + 3, oy + ph * scale + 4,
+                           outline='', fill='#d4dce6')
+        c.create_rectangle(ox, oy, ox + pw * scale, oy + ph * scale, outline='#c5cfda', fill='#fffefa')
+        overlay = s['batch_overlay']
         done = set(self.state['done']) if self.state else set()
-        batch = set(self.batch_range())
+        batch = set(self.batch_range(s)) if overlay else set()
         index = {color: 0 for color in COLORS}
         for color, _label, xy in paths:
             i = index.get(color, 0)
@@ -417,28 +520,35 @@ class App:
             if len(pts) < 2:
                 continue
             selected = color == s['color']
-            if selected and i in batch:
-                fill, width = '#d62d20', 2.5
-            elif selected and i in done:
-                fill, width = '#b9b4ab', 1.2
-            else:
-                fill, width = INK.get(color, '#242423') if selected else '#e3e0da', 1.2
+            fill, width = INK.get(color, '#242423'), 1.2
+            if overlay:
+                if not selected:
+                    fill = '#e3e0da'
+                elif i in batch:
+                    fill, width = '#b62d25', 2.3
+                elif i in done:
+                    fill = '#aaa7a0'
             c.create_line(*[v for p in pts for v in p], fill=fill, width=width, capstyle='round')
-        c.create_text(10, 10, anchor='nw', fill='#777', font=('TkDefaultFont', 9),
-                      text=f'{s["color"]}: grey = finished, red = next batch ({len(batch)} strokes)')
+        hint = f'{pw:g} × {ph:g} mm  ·  {len(paths)} strokes'
+        if overlay:
+            hint += f'  ·  {s["color"].capitalize()}  ·  {len(batch)} selected in red'
+        c.create_text(10, 8, anchor='nw', fill='#465970', font=('TkDefaultFont', 9), text=hint)
 
     # ------------------------------------------------------- stroke playback
     def play_toggle(self):
         if self.play and self.play['running']:
             self.play['running'] = False
-            self.play_button.config(text='▶ Resume')
+            if self.play_timer is not None:
+                self.root.after_cancel(self.play_timer)
+                self.play_timer = None
+            self.play_button.config(text='Resume')
             return
         if self.play is None and not self.play_start():
             return
         self.play['running'] = True
         self.play['wall'] = time.monotonic()
-        self.play_button.config(text='⏸ Pause')
-        self.root.after(30, self.play_tick)
+        self.play_button.config(text='Pause')
+        self.play_timer = self.root.after(30, self.play_tick)
 
     def play_start(self):
         from .playback import timeline, total
@@ -465,6 +575,7 @@ class App:
 
     def play_tick(self):
         from .playback import clock, locate
+        self.play_timer = None
         p = self.play
         if p is None or not p['running']:
             return
@@ -495,18 +606,20 @@ class App:
                            f'{clock(p["t"])} / {clock(p["total"])} at the arm\'s pace')
         if p['t'] >= p['total']:
             p['running'] = False
-            self.play_button.config(text='▶ Play again')
+            self.play_button.config(text='Play again')
             self.play_text.set(f'Done: {p["strokes"]} strokes in {clock(p["total"])} (planner timing).')
             self.play = None  # the next Play starts from the beginning; the drawing stays visible
             return
-        self.root.after(30, self.play_tick)
+        self.play_timer = self.root.after(30, self.play_tick)
 
-    def play_stop(self, keep_text=False):
+    def play_stop(self):
+        if self.play_timer is not None:
+            self.root.after_cancel(self.play_timer)
+            self.play_timer = None
         self.play = None
         self.canvas.delete('play')
-        self.play_button.config(text='▶ Play strokes')
-        if not keep_text:
-            self.play_text.set('Play shows the selected colour stroke by stroke, in drawing order.')
+        self.play_button.config(text='Play strokes')
+        self.play_text.set('Playback shows the selected ink colour.')
 
     def play_reset(self):
         self.play_stop()
@@ -524,6 +637,8 @@ class App:
             return None
 
     def copy_gemini_prompt(self):
+        if self.v['quality'].get() == 'claude':
+            self.v['quality'].set('high')
         prompt = gemini_web_prompt(self.v['quality'].get())
         self.root.clipboard_clear()
         self.root.clipboard_append(prompt)
@@ -533,10 +648,10 @@ class App:
             'end',
             '\n--- Copied Gemini web prompt (Pic style set to "trace") ---\n'
             f'{prompt}\n'
-            'Paste photo + prompt into gemini.google.com, download PNG, then click Upload picture → strokes…\n',
+            'Paste photo + prompt into gemini.google.com, download PNG, then choose the image in Artwork.\n',
         )
         self.console.see('end')
-        self.say('Prompt copied & style set to trace. Paste in Gemini web, download PNG, then Upload.')
+        self.say('Prompt copied. Use Trace style with the illustration you download.')
 
     def configure_remote(self):
         from tkinter import messagebox, simpledialog
@@ -558,10 +673,13 @@ class App:
             'Remote token (optional)',
             'Paste bearer token printed by the notebook (leave blank if none):',
             initialvalue=auth_token() or '',
+            show='*',
             parent=self.root,
         )
+        if tok is None:
+            return False
         try:
-            save_config(url, tok if tok is not None else '')
+            save_config(url, tok)
         except RuntimeError as exc:
             messagebox.showerror('Remote GPU URL', str(exc), parent=self.root)
             return False
@@ -569,11 +687,11 @@ class App:
         return True
 
     def upload_picture(self):
-        from tkinter import filedialog
+        from tkinter import filedialog, messagebox
         from .remote import server_url
 
         s = self.settings()
-        if s['style'] == 'remote':
+        if s['style'] == 'remote' and s['quality'] != 'claude':
             try:
                 server_url()
             except RuntimeError:
@@ -590,20 +708,18 @@ class App:
         self._pic_dir = str(Path(image).parent)
         out = picture_out(image)
         try:
-            max_black = int(s['max_black']) if s['max_black'] else None
+            max_black = int(s['max_black']) if s['max_black'] and s['quality'] != 'claude' else None
+            if max_black is not None and max_black < 1:
+                raise ValueError
         except ValueError:
-            max_black = None
+            return messagebox.showerror('Max lines', 'Enter a positive whole number or leave Max lines blank.',
+                                        parent=self.root)
 
         def converted(code):
             if code != 0 or not out.is_file():
                 return self.say('Conversion failed; see the console.')
-            # Load it for drawing from the first stroke; the arm still moves only after Run batch is confirmed.
-            self.selected_job = None
-            self.v['strokes'].set(os.path.relpath(out))
-            self.v['mode'].set('draw')
-            self.v['start'].set('0')
-            self.b['resume'].set(False)
-            self.say(f'Loaded {out}. Check the preview, then Simulate or Run batch (air first).')
+            self.load_artwork(os.path.relpath(out))
+            self.say(f'Loaded {out}. Inspect the preview or simulate the result.')
             if self.b['sim_after'].get():
                 self.root.after(200, self.simulate)
 
@@ -616,8 +732,22 @@ class App:
 
         path = filedialog.askopenfilename(title='Strokes JSON', initialdir='out', filetypes=[('Strokes', '*.json')])
         if path:
-            self.selected_job = None
-            self.v['strokes'].set(os.path.relpath(path))
+            self.load_artwork(os.path.relpath(path))
+
+    def load_example(self):
+        self.load_artwork('')
+        self.say('Bundled portrait loaded. You can simulate it without a robot.')
+
+    def load_artwork(self, path):
+        self.selected_job = None
+        self.v['strokes'].set(path)
+        self.v['mode'].set('air')
+        self.v['start'].set('0')
+        self.v['count'].set('1')
+        self.b['resume'].set(False)
+        self.b['go_start'].set(False)
+        self.b['execute'].set(False)
+        self.b['batch_overlay'].set(False)
 
     def select_job(self, robot_id, name):
         from tkinter import messagebox
@@ -627,6 +757,7 @@ class App:
             self.selected_job = (robot_id, name, load(robot_id, name))
         except (OSError, ValueError, KeyError) as exc:
             return messagebox.showerror('Drawing job', str(exc), parent=self.root)
+        self.b['execute'].set(False)
         self.b['resume'].set(True)
         self.refresh()
 
@@ -662,20 +793,28 @@ class App:
     def clear_job(self):
         self.selected_job = None
         self.b['resume'].set(False)
+        self.b['execute'].set(False)
         self.refresh()
 
     # -------------------------------------------------------------- actions
-    def run_batch(self):
+    def run_batch(self, *, draw_remaining=False):
         from tkinter import messagebox
 
         s = self.settings()
         if not s['id']:
             return messagebox.showwarning('Robot ID', 'Pick the robot ID you taught.')
+        if draw_remaining or s['execute']:
+            self.refresh()
+        if draw_remaining:
+            if not self.state or not self.state['total']:
+                return messagebox.showwarning('Draw', f'This file has no {s["color"]} strokes.', parent=self.root)
+            if self.state['next'] is None:
+                return messagebox.showinfo('Draw', 'This colour is finished. Select the next ink colour.', parent=self.root)
+            s.update(mode='draw', resume=True, execute=True, count=self.state['total'] - self.state['next'])
         if s['execute']:
             if not s['port']:
                 return messagebox.showwarning('Port', 'Pick the follower serial port.')
-            self.refresh()  # re-read the logs so the confirmed range is the one --resume will pick
-            batch = self.batch_range()
+            batch = self.batch_range(s)
             if s['mode'] != 'swatch' and not batch:
                 return messagebox.showwarning('Nothing to draw', 'No strokes left in this range; set Start or untick Resume.')
             what = 'a registration dash' if s['mode'] == 'swatch' else f'{s["color"]} strokes {batch.start}–{batch.stop - 1}'
@@ -699,19 +838,8 @@ class App:
         return True
 
     def draw_all(self):
-        """One click: draw every unfinished stroke of the selected colour in a single confirmed batch."""
-        from tkinter import messagebox
-
-        self.refresh()
-        if not self.state or not self.state['total']:
-            return messagebox.showwarning('Draw', f'This strokes file has no {self.v["color"].get()} strokes.')
-        if self.state['next'] is None:
-            return messagebox.showinfo('Draw', 'Every stroke of this colour is already drawn. Pick the next colour.')
-        self.v['mode'].set('draw')
-        self.b['resume'].set(True)
-        self.b['execute'].set(True)
-        self.v['count'].set(str(self.state['total'] - self.state['next']))
-        self.run_batch()  # same confirmation dialog, now showing the full remaining range
+        """Offer to run the next contiguous group of unfinished strokes."""
+        self.run_batch(draw_remaining=True)
 
     def simulate(self):
         if not self.mount_ready(self.settings()):
@@ -741,7 +869,7 @@ class App:
         if replace and not messagebox.askyesno('Teach', f'{profile} exists. Back it up and teach a new one?'):
             return
         if messagebox.askokcancel('Teach', 'Support the arm with torque off. Follow the console prompts and press '
-                                  '"Enter" for each reading.'):
+                                  '"Answer prompt" for each reading.'):
             self.launch(teach_command(s, replace), done=lambda _code: self.refresh())
 
     def teach_corners(self):
@@ -758,17 +886,27 @@ class App:
                  '2. Touch the pen to each corner of the drawing area at writing pressure, in this order:\n'
                  '     R1C1 far-left → R1C3 far-right → R3C1 near-left → R3C3 near-right.\n'
                  '   Keep about 10 mm inside the paper edge and hold the wrist at the same angle each time.\n'
-                 '3. Hold still and press "⏎ Enter" after each touch.\n\n'
+                 '3. Hold still and press "Answer prompt" after each touch.\n\n'
                  'The sheet size is measured from the corners; the pen lifts 8 mm between strokes.')
         if messagebox.askokcancel('Teach paper (4 corners)', note + steps):
             self.launch(paper_corners_command(s), done=lambda code: (self.refresh(), self.draw_preview(),
                                                                        code == 0 and self.say('New sheet taught. Preview now uses its size.')))
 
+    def check_bus(self):
+        from tkinter import messagebox
+
+        s = self.settings()
+        if not (s['id'] and s['port']):
+            return messagebox.showwarning('Check bus', 'Pick the robot ID and port.')
+        self.launch(base_command() + ['check-bus', '--id', s['id'], '--port', s['port']])
+
     def release(self):
         from tkinter import messagebox
 
         s = self.settings()
-        if s['id'] and s['port'] and messagebox.askyesno(
+        if not (s['id'] and s['port']):
+            return messagebox.showwarning('Release arm', 'Pick the robot ID and port.', parent=self.root)
+        if messagebox.askyesno(
                 'Release arm', 'Are you physically supporting the arm? The five arm joints will go limp.'):
             self.launch(base_command() + ['release', '--id', s['id'], '--port', s['port'], '--supported'])
 
@@ -778,13 +916,16 @@ class App:
             return self.say('A command is still running.')
         self.console.insert('end', f'\n$ {shlex.join(cmd[1:])}\n')
         self.console.see('end')
+        self.log_tabs.select(0)
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                      bufsize=0, start_new_session=False)
         self.on_done = done
+        self.arm_motion = cmd[3] in ('grip', 'release') or (cmd[3] == 'run' and '--execute' in cmd)
         for button in self.actions:
             button.state(['disabled'])
         self.stop_button.state(['!disabled'])
-        self.enter_button.state(['!disabled'])
+        if cmd[3] == 'teach' or (cmd[3] == 'run' and '--execute' in cmd and '--go-start' in cmd):
+            self.enter_button.state(['!disabled'])
         self.say('Running…')
         threading.Thread(target=self.read, args=(self.proc,), daemon=True).start()
 
@@ -808,13 +949,15 @@ class App:
         self.root.after(80, self.pump)
 
     def finished(self):
-        code = self.proc.wait() if self.proc else 0
+        code = self.proc.wait()
+        self.proc.stdin.close()
+        self.proc.stdout.close()
         self.proc = None
         for button in self.actions:
             button.state(['!disabled'])
         self.stop_button.state(['disabled'])
         self.enter_button.state(['disabled'])
-        self.say('Finished' if code == 0 else f'Stopped (exit {code}); check the console and the page')
+        self.say('Finished' if code == 0 else f'Command stopped (exit {code}). Check Activity for details.')
         done, self.on_done = getattr(self, 'on_done', None), None
         if done:
             done(code)
@@ -835,7 +978,7 @@ class App:
         if self.proc and self.proc.poll() is None:
             self.proc.send_signal(signal.SIGINT)
             self.stop_button.state(['disabled'])
-            self.say('Stop sent: the arm holds its measured pose. Support it before releasing.')
+            self.say('Stop requested. Support the arm before releasing it.' if self.arm_motion else 'Stopping…')
 
     def say(self, text):
         self.status.config(text=text)
@@ -846,14 +989,14 @@ class App:
         if self.closing:
             return  # already waiting for the hold; a second close must not send another Ctrl-C
         if self.proc and self.proc.poll() is None:
-            if not messagebox.askyesno('Quit', 'A command is running. Stop it (hold pose) and quit?'):
+            if not messagebox.askyesno('Quit', 'A command is running. Stop it and quit?'):
                 return
             if self.proc is None:  # it finished while the dialog was open
                 return self.root.destroy()
             # Close only after the child has written its hold and its log; finished() destroys the window.
             self.closing = True
             self.stop()
-            self.say('Waiting for the arm to hold before closing…')
+            self.say('Waiting for the command to finish stopping…')
             return
         self.root.destroy()
 
@@ -863,7 +1006,10 @@ def main():
 
     from tkinter import messagebox
 
-    root = tk.Tk()
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        raise RuntimeError(f'Cannot open the desktop panel ({exc}). Use so-paints sim for headless rendering.') from exc
     # A bad entry (an empty Count, letters in Z offset) raised inside a button callback and was only
     # printed to the terminal; show it instead.
     root.report_callback_exception = lambda _type, exc, _tb: messagebox.showerror('Control panel', str(exc) or repr(exc))

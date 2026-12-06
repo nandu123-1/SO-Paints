@@ -1,131 +1,84 @@
-# Claude paints Jensen
+# SO-Paints
 
-Give Claude Code an SO-101 follower, four markers, and a sheet of paper. The arm draws Jensen Huang in black, hatches the green heart, shades his hair in grey, and signs the sheet in orange. This repository contains the 271 original stroke paths, a headless MuJoCo simulation, and a controller you can teach to your own desk.
+**Turn a photo into a real pen drawing with a LeRobot SO-101 follower.**
 
-![The SO-101 draws Jensen and a green heart. Fable calls grey hair shading “extra dark scribble.” The operator replies “no go shade gray!” The arm shades the hair and signs in orange.](assets/drawing.gif)
+Choose a style, preview the strokes on a virtual sheet, and rehearse the motion in MuJoCo. On a calibrated follower, SO-Paints uses LeRobot's SO-101 driver to follow the same path with a pencil or marker.
 
-| The original physical drawing | The same strokes in simulation |
+| Pixel-art preview | Bundled drawing in MuJoCo |
 | --- | --- |
-| ![Photograph of the signed four-marker drawing](assets/physical-result.png) | ![Ink left by simulated nib contact](assets/simulation.png) |
+| ![Four-colour pixel-art portrait preview](assets/roscon-pixel.png) | ![Simulated four-colour portrait drawn by an SO-101](assets/original/simulation.png) |
 
-[Try it in simulation](#draw-it-in-simulation) with just a computer, or use the shopping list below to draw it on paper.
+## Try it without a robot
 
-## Get the code
-
-Install Git and Python 3.12, then open a terminal and run the two commands below. To follow the guided setup, install [Claude Code](https://code.claude.com/docs/en/quickstart) and start it with `claude` in the project folder.
-
-```sh
-git clone https://github.com/vlongle/claude-paints-jensen.git
-cd claude-paints-jensen
-```
-
-## What to buy
-
-| Item | What you need it for | Where to buy |
-| --- | --- | --- |
-| Seeed Studio SO-ARM101 Pro assembled kit | The **follower** holds the marker. One powered, calibrated follower with a USB cable and base clamp is enough. | [Micro Center](https://www.microcenter.com/product/713942/so-arm101-pro-assembled-kit-lerobot-compatible-6dof-robotic-arm) |
-| Crayola broad-line markers, 12-count | Use **black, green, grey (Dolphin Gray), and orange**, one at a time. | [Amazon](https://www.amazon.com/dp/B003HGGPLW) |
-| White US Letter printer paper, 8½ × 11 inches | Use one sheet for the printed guide, one for the portrait, and a few for test marks. | [Amazon](https://www.amazon.com/dp/B01FV0F8H8) |
-| ScotchBlue painter’s tape | Tape the sheet to a flat board and secure the marker to the fixed gripper jaw. | [Amazon](https://www.amazon.com/dp/B00004Z4DU) |
-| Logitech C920 USB webcam | Optional. It gives you a fixed overhead view for checking marks between passes. | [Amazon](https://www.amazon.com/dp/B006JH8T3S) |
-| NEEWER desk-clamp camera arm | Optional with the webcam. Choose a mount with a desk clamp and a ¼-inch screw for the C920. | [Amazon](https://www.amazon.com/dp/B0B4B314CG) |
-
-![SO-101 drawing desk with the follower facing the taped sheet and the webcam on a separate desk clamp](assets/drawing-desk.jpg)
-
-## Draw it on paper
-
-1. Clamp the follower to a sturdy desk. Secure a flat board within reach. If you use the webcam, frame the whole page as shown above.
-2. Print the [US Letter registration guide](assets/registration-letter.pdf) in **landscape at 100% (Actual Size)**. With a ruler, check that the outer crosses are **136 mm apart horizontally and 108 mm vertically**. Have an **8 mm spacer** ready for teaching the lifted marker position.
-3. Open Claude Code in this checkout and paste the prompt below. The [hardware guide](docs/hardware.md) covers calibration, fitting the black marker, and checking a stroke on scrap before switching to the final sheet.
-
-   > Help me draw this portrait on my SO-101 follower. Read AGENTS.md and docs/hardware.md. Start with the simulation, then walk me through desk setup and the first black test mark.
-
-## Draw it in simulation
-
-Use Python 3.12 and a terminal in this checkout. The first install needs internet access. The simulation then runs locally on a CPU, including on a machine without a display.
+Start in the project directory with Python 3.12. The desktop app uses Tk. On Ubuntu or Debian, install the Tk package for your Python if `python3.12 -m tkinter` cannot open a window.
 
 ```sh
 python3.12 -m venv .venv
 source .venv/bin/activate
-python -m pip install -e .
-python -m portrait sim
+python -m pip install -e '.[vision]'
+so-paints gui
 ```
 
-On Windows, activate the environment with `.venv\Scripts\Activate.ps1` in PowerShell. Open **out/sim/replay.gif** to watch the arm, or **out/sim/portrait.png** for the final sheet. The run also writes the MuJoCo scene, the joint trajectory, contact samples and a JSON report.
+1. In **Artwork**, choose **Cartoon** for a portrait or **Pixel** for a pixel-art drawing, then select **Choose image and convert…**.
+2. Inspect the drawing in the preview. Use **Size %**, **X mm**, and **Y mm** to place it on the sheet. **Play strokes** animates the ink colour selected in **Drawing**.
+3. Choose **Simulate in MuJoCo** to render the finished sheet and a replay in `out/gui_sim/`. The bundled example is ready to simulate as soon as the app opens.
 
-![Simulation replay with the accumulating drawing and a side view of the moving arm](assets/replay.gif)
-
-## Run it with Claude Code
-
-Start `claude` in this checkout and paste:
-
-> Reproduce the four-marker portrait. Read AGENTS.md. Run the simulation, inspect the drawing, and tell me how many strokes each marker makes. I’ll tell you when I’m ready to set up my follower.
-
-You can also run each command directly from a terminal.
-
-## What is being reproduced?
-
-| Stage | Original stroke paths | Subject |
-| --- | ---: | --- |
-| Black | 153 | Jacket, hair, glasses and face |
-| Green | 45 | Heart |
-| Grey (`gray` in commands) | 28 | Hair shading |
-| Orange | 45 | Handwritten “FABLE 5.2 / MARTINGALE” |
-
-The photographed run used 18 drawing passes and about 44 minutes of arm movement. Some strokes were retraced when a marker barely touched. The default simulation draws each path once. The portable controller fits the artwork inside a 136 × 108 mm teaching rectangle and preserves its proportions. The signed picture on another arm will vary with nib width, compliance and registration. [Original pass counts and timings](assets/original-passes.csv)
-
-Both modes use the same page coordinates, pen lifts, five-joint kinematics and path planner. MuJoCo positions the joints and checks nib–paper contact at each planned pose. It models ideal joint tracking and a rigid nib. Ink flow, servo lag, flex and grasping a new marker are physical variables you check at the desk. The original robot produced the photograph. The portable hardware adapter in this release has been exercised with a simulated motor bus and still needs a fresh physical run on a reader’s setup.
-
-The exact input is [strokes.json](portrait/strokes.json). The original canvas extends beyond both zero and one. The loader fits its complete bounding box in physical units so the heart and the signature both fit on the page. The [run notes](docs/run-notes.md) explain the marker and pressure decisions behind the film.
+The CLI can do the same work on a machine without a display.
 
 ```sh
+so-paints convert photo.jpg --style cartoon --out out/portrait/strokes.json --preview out/portrait/preview.png
+so-paints sim --strokes out/portrait/strokes.json --out out/portrait/sim
+```
+
+`python -m portrait` also works for every command. Start the app and CLI from the same project directory so they share `out/` and `local/`.
+
+## Draw with a real SO-101
+
+You need a powered SO-101 follower, a fixed base and drawing surface, and a pencil or fine marker. The printable gripper adapter fits the stock jaws. A second design replaces the gripper mechanically. [Pen mounts and print files](cad/README.md)
+
+```sh
+python -m pip install -e '.[vision,hardware]'
+lerobot-find-port
+lerobot-calibrate --robot.type=so101_follower --robot.port=/dev/ttyACM0 --robot.id=my-follower
+```
+
+Use your follower's port in place of `/dev/ttyACM0`. Follow the official motor setup before calibrating a new arm. [LeRobot SO-101 setup](https://huggingface.co/docs/lerobot/en/so101)
+
+1. In **Arm setup**, enter the same robot ID and port. Choose the mount, measure the pen extension if applicable, and run **Check motor bus**.
+2. Teach the writing surface with **Teach paper (4 corners)** or **Teach colour**. Follow the prompts in **Activity** with **Answer prompt**.
+3. In **Drawing**, leave **Enable physical motion** off for the offline route check. Start with one stroke in **Air** mode. Once the offline check succeeds, confirm one powered air stroke and make a swatch on scrap at the same height before drawing a batch.
+
+The [hardware guide](docs/hardware.md) covers mounting, calibration, swatches, saved jobs, and recovering from a stopped stroke. A saved job keeps its artwork, paper layout, and per-colour progress together.
+
+## Choose a drawing style
+
+| Artwork | Start with |
+| --- | --- |
+| A portrait | `cartoon` for a single-colour outline, or `sketch` for shading |
+| A pet or detailed illustration | `pro` for smooth curves, or `fine` for lighter details |
+| A pixel portrait or full composition | `pixel` with Portrait or Whole framing |
+| Existing ink or line art | `trace` to extract drawable lines |
+
+Local styles run without an API key. Optional modes include Gemini, Claude, remote illustration services, and VectorPD. The service modes upload the source image to the selected provider. [Style and model options](docs/hardware.md#conversion-quality)
+
+## How it works
+
+SO-Paints converts images into ordered, colour-labelled paths. The planner fits those paths to the taught page and generates five-joint motion, including pen lifts between strokes. MuJoCo checks simulated nib contact. On a physical arm, the controller uses the pinned [LeRobot SO-101 follower and Feetech bus code](https://github.com/huggingface/lerobot/tree/fe1c54594f6ba275fccf210b9f7b11f0e2324b89) for motor calibration, feedback, and commands. The drawing motion is planned from strokes and the paper profile.
+
+| Directory | Contents |
+| --- | --- |
+| [`portrait/`](portrait/) | Desktop app, image conversion, motion planner, MuJoCo, LeRobot integration |
+| [`cad/`](cad/) | FreeCAD sources, print plates, and mount exports |
+| [`docs/`](docs/) | Operator instructions, registration sheets, and credits |
+| [`assets/`](assets/) | Demo artwork and simulator media |
+| [`scripts/`](scripts/) | Isaac Sim replay and optional remote illustration server |
+| [`tests/`](tests/) | Conversion, planning, and simulated motor tests |
+
+```sh
+python -m pip install -e '.[vision,claude]'
 python -m unittest discover -s tests -v
 ```
 
-## Custom Pen Holder, Photo-to-Sketch & USB Camera
+## Credits and licensing
 
-**High** is the default conversion quality in the CLI and desktop panel. It keeps finer features and uses longer stroke budgets where the image has detail worth drawing. Select **Standard** or pass `--quality standard` for the original rendering. See the [style guide](docs/hardware.md#conversion-quality) for the stroke and marker choices.
-
-Built on top of the original SO-101 follower workflow:
-
-- **3D-Printed Quick-Swap Pen Holder (`cad/`)**: Print [`cad/SO101_PenHolder_PrintPlate.3mf`](cad/SO101_PenHolder_PrintPlate.3mf) (`SO101_PenHolder_Body` + `SO101_Thumbscrew_M8`) and swap it onto the `wrist_roll` horn using the same 4 screws (leaving the unbolted gripper servo plugged into the bus cable for `SO101Follower` connection).
-- **Dual-Mount Kinematics (`--mount gripper | pen-holder`)**:
-  ```sh
-  # Simulate with the custom pen holder (pen sticking 70 mm past bottom rim, 90°-indexed on horn)
-  .venv/bin/python -m portrait sim --mount pen-holder --pen-extension 70 --out out/sim_pen
-
-  # Teach & run real hardware under separate profile IDs for each mount
-  .venv/bin/python -m portrait teach --id so101_pen --port /dev/ttyACM0 --color black --mount pen-holder --pen-extension 70
-  .venv/bin/python -m portrait run   --id so101_pen --port /dev/ttyACM0 --color black --mode draw --strokes out/my_sketch.json --execute
-  ```
-- **Photo-to-Sketch Stroke Converter (`portrait convert`)**:
-  ```sh
-  .venv/bin/python -m portrait convert photo.jpg --style sketch --out out/my_sketch.json --preview out/my_sketch.png
-  .venv/bin/python -m portrait sim --mount pen-holder --strokes out/my_sketch.json --nib-width 2 --out out/sim_my_sketch
-  ```
-- **Pixel Art Style (`--style pixel`)**:
-  **Portrait** crops around a detected face. **Whole** keeps the composition and uses ink coverage to retain thin outlines and colour accents. Both use the four supported markers and blank paper. Grid size is adjustable from 8 to 72 cells on the long edge. High defaults to 40 for portrait and 64 for whole, with a 45-minute motor-time target. Motor time excludes marker swaps and registration.
-  ```sh
-  .venv/bin/python -m portrait convert assets/simulation.png --style pixel --pixel-mode whole \
-    --pixel-grid 72 --pixel-minutes 38 --out out/roscon-demo/strokes.json --preview out/roscon-demo/preview.png
-  .venv/bin/python -m portrait job create --id roscon-demo --name jensen-pixel --strokes out/roscon-demo/strokes.json
-  .venv/bin/python -m portrait sim --id roscon-demo --job jensen-pixel --nib-width 10 --out out/roscon-demo/sim
-  ```
-  [ROSCon pixel-art preview](assets/roscon-pixel.png)
-- **USB Camera & Auto Paper Detection (`portrait cam`, `calibrate-cam`, `teach --from-cam`)**: named camera roles (`--cam phone|wrist`) come from a LeRobot robot JSON, by default `~/.cache/huggingface/lerobot/robots/aso104.json`; point `PORTRAIT_CAM_PROFILE` at your own file or pass `--index N`. `calibrate-cam` rejects corner touches that do not form a flat rectangle. Add `--touch-z` to `teach --from-cam` whenever the board, sheet stack or pen changed.
-  ```sh
-  .venv/bin/python -m portrait cam --list
-  .venv/bin/python -m portrait cam --cam phone --detect-paper --snapshot out/desk.png
-
-  # Custom gripped pen tip pivot calibration + fast 5-pose or overhead-camera sheet calibration
-  .venv/bin/python -m portrait calibrate-tip --id aso104 --port /dev/ttyACM0
-  .venv/bin/python -m portrait calibrate-cam --id aso104 --port /dev/ttyACM0 --color black --mount gripper --tip 57.53 12.88 -130.26
-  .venv/bin/python -m portrait teach         --id aso104 --port /dev/ttyACM0 --color black --mount gripper --tip 57.53 12.88 -130.26 --from-cam
-  .venv/bin/python -m portrait teach         --id aso104 --port /dev/ttyACM0 --color black --mount gripper --tip 57.53 12.88 -130.26 --auto-size --quick
-  ```
-
-## Save a drawing job
-
-In the desktop panel, upload or select artwork, set its size and position, then click **Save job**. **Open job** restores the planned drawing and per-colour progress. The job owns a copy of the strokes and the chosen page layout. Use a separate job for each physical sheet.
-
-For a live demo, create the job with your calibrated follower ID and leave the sheet fixed across marker changes. Teach each marker against the same registration crosses. Use **Simulate**, then rehearse in air and check a swatch before the first drawing batch. [Drawing job commands and marker changes](docs/hardware.md#saved-drawing-jobs)
+SO-Paints builds on `vlongle/claude-paints-jensen` and uses Hugging Face LeRobot and The Robot Studio's SO-101 model. See [credits and licensing](docs/credits.md) for the status of the inherited code, artwork, and model files.

@@ -44,7 +44,7 @@ def _add_layout_args(parser):
 
 
 def main():
-    cli = argparse.ArgumentParser(prog='python -m portrait')
+    cli = argparse.ArgumentParser(prog='so-paints', description='Drawing studio for the LeRobot SO-101 follower')
     sub = cli.add_subparsers(dest='command', required=True)
 
     sim = sub.add_parser('sim', help='replay strokes on the MuJoCo follower')
@@ -86,8 +86,9 @@ def main():
     conv.add_argument('--pixel-grid', type=int, help='cells along the longer side (8..72, high defaults 40 portrait / 64 whole)')
     conv.add_argument('--pixel-mode', choices=('portrait', 'whole'), help='focus on a face or keep the entire source image')
     conv.add_argument('--pixel-minutes', type=float, help='target drawing time in minutes (high 45, standard 35)')
-    conv.add_argument('--quality', choices=('high', 'standard'), default='high',
-                      help='high-detail or classic conversion for all styles except VectorPD')
+    conv.add_argument('--quality', choices=('high', 'standard', 'claude'), default='high',
+                      help='high-detail or classic conversion for all styles except VectorPD; '
+                           'claude: Claude draws the strokes from the photo (Claude API, any style)')
     conv.add_argument('--no-top-title', action='store_true', help='drop top header/text above subject')
     _add_paper_arg(conv)
 
@@ -152,6 +153,10 @@ def main():
     gp.add_argument('--torque', type=int, default=750, help='STS3215 Max_Torque_Limit 100..1000 (default 750 = 75%%)')
     gp.add_argument('--open', action='store_true', help='open jaws outward instead of squeezing')
     gp.add_argument('--release', action='store_true', help='disable torque on gripper joint only')
+
+    bus_check = sub.add_parser('check-bus', help='check motor IDs and position replies without moving the arm')
+    bus_check.add_argument('--id', required=True)
+    bus_check.add_argument('--port', required=True)
 
     for name in ('teach', 'run', 'release'):
         p = sub.add_parser(name)
@@ -247,6 +252,7 @@ def main():
             {
                 'teach': hardware.teach,
                 'run': hardware.run,
+                'check-bus': hardware.check_bus,
                 'release': hardware.release,
                 'grip': hardware.grip,
                 'calibrate-tip': hardware.calibrate_tip,

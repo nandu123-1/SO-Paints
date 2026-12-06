@@ -15,9 +15,11 @@ lerobot-calibrate --robot.type=so101_follower --robot.port="$PORT" --robot.id="$
 
 ## Control panel
 
-`python -m portrait gui` opens a desktop panel (Tk, no extra install). Start it from this checkout so `local/<id>` resolves. It shows the strokes file, with finished strokes in grey and the next batch in red, and the progress of each colour. It runs the same commands listed below: batches (preview, or with **Move the arm** ticked, a confirmed `--execute`), simulation, grip, teach and release. **Stop** sends Ctrl-C, so the arm holds its measured pose. **Enter** answers the teach prompts that appear in the console.
+Open the Tk desktop panel with `so-paints gui` or `python -m portrait gui`. Start it from this checkout so the app and CLI use the same `local/<id>` folder. Use **Arm setup** to select a follower, teach its paper profile, or check the motor bus. **Answer prompt** confirms the current instruction in **Activity**. **Stop** interrupts a running command. During a powered draw, the controller attempts to hold its measured pose on interruption.
 
-**Upload picture → strokes…** converts a photo or drawing with `convert`, using the chosen style, line limit and the profile's sheet size. It writes a new `out/<name>/strokes.json` and `preview.png`, and never overwrites an earlier file, because logs are tied to the file they drew. The panel then loads the new file for drawing from stroke 0. Check the preview, optionally simulate, and run an air batch before ticking **Move the arm**. Converting needs the vision extra: `pip install -e '.[vision]'`.
+In **Artwork**, **Choose image and convert…** uses the selected style, line limit and paper size. Each conversion writes a new `out/<name>/strokes.json` and `preview.png` so its progress stays tied to that artwork. New artwork opens in Air mode with physical motion disabled. **Simulate in MuJoCo** writes an image and replay without opening the USB port. Install the vision extra for local image conversion with `pip install -e '.[vision]'`.
+
+Use **Drawing** to set the colour, mode and batch range or select a saved job. Select **Show batch overlay** to see finished strokes in grey and the selected batch in red. **Progress** shows completion by colour. **Enable physical motion** enables the confirmation for a powered batch.
 
 Choose **pixel** to enable the pixel options. In High quality, **Portrait** crops around the subject and defaults to 40 cells. **Whole** keeps the composition and defaults to 64 cells. Use a finer nib for small cells. **Minutes** sets the approximate motor-time target. The default is 45 minutes in High and 35 in Standard. Transparent areas of the image become blank paper.
 
@@ -52,6 +54,8 @@ The **vectorpd** style (`convert --style vectorpd`) follows VectorPD (Liang et a
 
 **Gemini, Remote, and Trace.** Gemini and Remote send the source photo to their configured providers. They save the returned illustration next to the strokes as `<out>_gemini.png` or `<out>_remote.png`. The key for Gemini comes from `GEMINI_API_KEY` or `local/gemini_api_key`. Trace runs locally and can use an illustration you already have. Teach each colour shown in the conversion result before drawing its strokes.
 
+**Claude quality.** Install the SDK with `pip install -e '.[vision,claude]'`. Choose Claude in the Quality menu or use `convert --quality claude`. The Claude API receives the photo and returns strokes as structured JSON. Configure `ANTHROPIC_API_KEY` or a key in `local/anthropic_api_key`. Set `CLAUDE_ART_MODEL` to choose the model. The style selector is disabled for this mode.
+
 For other presentation drawings, use the **pro** style (`convert --style pro`). It draws smooth single-line contours with joined endpoints, keeps strokes at about 4 mm or longer, and orders them to keep pen-up travel short. High quality uses closer hatching in dark regions. Convert with `--paper-size` set to the taught sheet so the detail matches the real drawing size.
 
 **Size and position.** `--scale 0.1..1.0` sets the drawing's size as a fraction of the largest fit, and `--offset DX DY` shifts it in mm from the sheet centre (+x toward C3, +y toward R3). Both apply to `run` and `sim`, and the panel has **Size %**, **X** and **Y** controls with a live preview. A drawing that would leave the taught sheet is refused. Every batch logs its layout, and `--resume` refuses a different scale or offset, so a drawing cannot shift halfway through.
@@ -69,7 +73,7 @@ Try it in simulation first with `python -m portrait sim --mount gripper-adapter 
 
 ## Teach the writing surface
 
-1. Print the [US Letter registration guide](../assets/registration-letter.pdf) in landscape at **100% / actual size**. For A4, run `python -m portrait template` and print `out/registration.svg` on landscape A4 at the same scale. Check that the outside crosses are 136 mm apart horizontally and 108 mm vertically. Place the guide at the height the final paper will occupy. Use tape or registration stops so you can exchange it for clean paper without shifting the board.
+1. Print the [US Letter registration guide](templates/registration-letter.pdf) in landscape at **100% / actual size**. For A4, run `python -m portrait template` and print `out/registration.svg` on landscape A4 at the same scale. Check that the outside crosses are 136 mm apart horizontally and 108 mm vertically. Place the guide at the height the final paper will occupy. Use tape or registration stops so you can exchange it for clean paper without shifting the board.
 2. Clamp the base. Put the entire rectangle in comfortable reach, with the top row on the far side. Keep tape, clips and other objects outside the travel area. Tape the uncapped marker to the fixed jaw so it stays mounted when torque is off. Use a small amount of nib compliance. Keep fingers outside the sweep during powered motion.
 3. With the arm supported and its joints unpowered, hand-guide the nib to each of the nine crosses. The program asks for two readings per cross. Take the first with the nib just touching at writing pressure. Put an 8 mm spacer on the same spot for the second. Keep the wrist roll and marker inclination similar at every reading. A faint dot on the template confirms contact.
 4. If the software rejects the grid, check the row/column order, spacer, wrist posture and print scale. Completion writes `local/<id>/black.json`. Retaping the marker or moving the board invalidates that measurement. To teach again, move the old colour profile to a backup filename.
@@ -93,6 +97,8 @@ python -m portrait run --port "$PORT" --id "$ARM" --color black --mode swatch --
 
 The dash should be about 11 mm long and centred on R2C2. Confirm a continuous line and a clean lift. Put the final sheet against the same registration stops. Start by checking one stroke, then draw small batches. These examples run the first six black strokes.
 
+The offline route check also reads the saved LeRobot motor calibration when available. If the motor calibration has changed since you taught the colour, support the arm and teach the colour again using `teach --replace` or **Teach colour** in the panel. Measure the current pen extension and keep the registration sheet fixed. A route-range error identifies the joint and target that exceeded its calibrated range.
+
 ```sh
 python -m portrait run --port "$PORT" --id "$ARM" --color black --mode draw --start 0 --count 1 --execute
 python -m portrait run --port "$PORT" --id "$ARM" --color black --mode draw --start 1 --count 5 --execute
@@ -107,6 +113,14 @@ python -m portrait release --port "$PORT" --id "$ARM" --supported
 ## If a stroke stops
 
 Ctrl-C requests a hold at the measured pose. A serial failure can also prevent a hold command from arriving. Keep the physical power switch accessible. Support the arm before releasing it, particularly if the tip stopped on paper. Each executed batch leaves a JSONL log under `local/<id>/logs/` with the labels, point indices, commanded and observed angles, and a completion record on success. The local stroke index in a log is relative to that batch’s start. Inspect the page before choosing the next `--start`. Clearing a partial mark may require fresh paper.
+
+A `Present_Position` parsing error indicates a failed motor response. Before motion, the controller can retry with individual reads. During motion it stops when feedback is lost. If a motor is missing from the scan, support the arm, turn off motor power, and check the cabling before retrying. Motor ID 3 is `elbow_flex`. **Release arm** can turn off and verify torque on reachable arm motors after you confirm the arm is supported. Any joint without a confirmed release is listed by name. Keep the arm supported and switch off motor power if release is incomplete.
+
+**Check bus** in the panel or the command below polls the model number and position of each motor five times without changing torque. Use it with the arm supported, motor power on and other arm commands closed. If ID 3 drops out, switch off motor power and reseat the three-pin leads at the elbow and their neighboring connections. Repeat the check. If several joints time out when torque comes on even after every idle read succeeds, check the follower power supply and its connection. Start with one air stroke after confirming a stable bus.
+
+```sh
+python -m portrait check-bus --port "$PORT" --id "$ARM"
+```
 
 `python -m portrait progress --id "$ARM"` reads those logs without opening the port. It lists how many strokes per colour have a finished motor path, the next unfinished `--start`, and the stroke an interrupted batch stopped in. A stroke counts as finished only once the arm moved on to the next stroke or the final return to hover. Air rehearsals never count. Progress uses the current taught profile and the latest drawing layout. Teaching a new profile starts a fresh progress record. To continue from the first unfinished stroke, replace `--start` with `--resume`, for example `python -m portrait run --port "$PORT" --id "$ARM" --color black --mode draw --resume --count 5 --execute`. The count is clipped to the strokes left in that colour. A finished motor path does not prove the marker left ink, so still check the page.
 

@@ -109,7 +109,7 @@ class MujocoBus:
                     for motor in motors}
         return {motor: float(degrees[self._joints[motor]]) for motor in motors}
 
-    def read(self, name, motor, *, normalize=True):
+    def read(self, name, motor, *, normalize=True, num_retry=0):
         index = self._joints[motor]
         if name == 'Operating_Mode':
             return 0
@@ -117,7 +117,7 @@ class MujocoBus:
             return int(not (self.model.opt.disableactuator & (1 << index)))
         raise KeyError(name)
 
-    def enable_torque(self, motors):
+    def enable_torque(self, motors, num_retry=0):
         for motor in motors:
             self.model.opt.disableactuator &= ~(1 << self._joints[motor])
 
